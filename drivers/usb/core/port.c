@@ -113,6 +113,92 @@ static ssize_t disable_show(struct device *dev,
 	return sysfs_emit(buf, "%s\n", disabled ? "1" : "0");
 }
 
+/* The caller holds the hub device lock and a runtime PM reference. */
+static int hub_port_set_disabled(struct usb_hub *hub, int port1, bool disabled)
+{
+	struct usb_device *hdev = hub->hdev;
+	struct usb_port *port_dev = hub->ports[port1 - 1];
+	int rc;
+
+	if (disabled && port_dev->child)
+		usb_disconnect(&port_dev->child);
+
+	rc = usb_hub_set_port_power(hdev, hub, port1, !disabled);
+	msleep(2 * hub_power_on_good_delay(hub));
+
+	if (disabled) {
+		usb_clear_port_feature(hdev, port1, USB_PORT_FEAT_C_CONNECTION);
+		if (!port_dev->is_superspeed)
+			usb_clear_port_feature(hdev, port1, USB_PORT_FEAT_C_ENABLE);
+	}
+
+	return rc;
+}
+
+/*
+ * Four-lane DP needs the SuperSpeed pairs. Drain the child while the
+ * link is still usable, then disable the port under the same lock used
+ * by hub_event() for enumeration. A successful power request alone does
+ * not tell us that the controller finished its endpoint commands.
+ */
+int usb_hub_ss_port_set_enabled(struct usb_device *hdev, int port1, bool enabled)
+{
+	struct usb_hcd *hcd;
+	struct usb_hub *hub;
+	struct usb_interface *intf;
+	struct usb_port *port;
+	u16 status, change;
+	int ret = -ENODEV;
+
+	if (!hdev || hdev->parent || hdev->speed < USB_SPEED_SUPER)
+		return -EINVAL;
+
+	hcd = bus_to_hcd(hdev->bus);
+	usb_lock_device(hdev);
+	hub = usb_hub_to_struct_hub(hdev);
+	if (!hub || hub->disconnected || port1 < 1 || port1 > hdev->maxchild ||
+	    HCD_DEAD(hcd) || hdev->state == USB_STATE_NOTATTACHED)
+		goto unlock;
+
+	hub_get(hub);
+	intf = to_usb_interface(hub->intfdev);
+	ret = usb_autopm_get_interface(intf);
+	if (ret)
+		goto put_hub;
+
+	if (hub->quiescing) {
+		ret = -EBUSY;
+		goto put_pm;
+	}
+
+	port = hub->ports[port1 - 1];
+	WRITE_ONCE(port->ss_lanes_held, !enabled);
+	ret = hub_port_set_disabled(hub, port1, !enabled);
+	if (!ret && HCD_DEAD(hcd))
+		ret = -ENODEV;
+	if (!ret && !enabled) {
+		ret = usb_hub_port_status(hub, port1, &status, &change);
+		if (!ret && (port->child || usb_port_is_power_on(hub, status)))
+			ret = -EBUSY;
+	}
+	if (ret && !HCD_DEAD(hcd)) {
+		WRITE_ONCE(port->ss_lanes_held, enabled);
+		if (!enabled)
+			usb_hub_set_port_power(hdev, hub, port1, true);
+	} else if (!ret && enabled) {
+		set_bit(port1, hub->change_bits);
+		usb_kick_hub_wq(hdev);
+	}
+put_pm:
+	usb_autopm_put_interface(intf);
+put_hub:
+	hub_put(hub);
+unlock:
+	usb_unlock_device(hdev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(usb_hub_ss_port_set_enabled);
+
 static ssize_t disable_store(struct device *dev, struct device_attribute *attr,
 			    const char *buf, size_t count)
 {
@@ -151,18 +237,7 @@ static ssize_t disable_store(struct device *dev, struct device_attribute *attr,
 		goto out_hdev_lock;
 	}
 
-	if (disabled && port_dev->child)
-		usb_disconnect(&port_dev->child);
-
-	rc = usb_hub_set_port_power(hdev, hub, port1, !disabled);
-	msleep(2 * hub_power_on_good_delay(hub));
-
-	if (disabled) {
-		usb_clear_port_feature(hdev, port1, USB_PORT_FEAT_C_CONNECTION);
-		if (!port_dev->is_superspeed)
-			usb_clear_port_feature(hdev, port1, USB_PORT_FEAT_C_ENABLE);
-	}
-
+	rc = hub_port_set_disabled(hub, port1, disabled);
 	if (!rc)
 		rc = count;
 
@@ -376,6 +451,8 @@ static int usb_port_runtime_resume(struct device *dev)
 
 	if (!hub)
 		return -EINVAL;
+	if (READ_ONCE(port_dev->ss_lanes_held))
+		return 0;
 	if (hub->in_reset) {
 		set_bit(port1, hub->power_bits);
 		return 0;

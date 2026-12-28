@@ -1680,6 +1680,11 @@ static inline void dwc3_pre_run_stop(struct dwc3 *dwc, bool is_on)
 		dwc->glue_ops->pre_run_stop(dwc, is_on);
 }
 
+void erhai_dwc3_publish_xhci(struct device *dev);
+bool erhai_dwc3_host_active(void);
+void erhai_usb_session_bump(void);
+unsigned int erhai_usb_session_generation(void);
+
 #if IS_ENABLED(CONFIG_USB_DWC3_HOST) || IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE)
 int dwc3_host_init(struct dwc3 *dwc);
 void dwc3_host_exit(struct dwc3 *dwc);

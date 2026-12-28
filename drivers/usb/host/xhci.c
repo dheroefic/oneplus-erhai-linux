@@ -965,8 +965,13 @@ int xhci_suspend(struct xhci_hcd *xhci, bool do_wakeup)
 		return 0;
 
 	if (hcd->state != HC_STATE_SUSPENDED ||
-	    (xhci->shared_hcd && xhci->shared_hcd->state != HC_STATE_SUSPENDED))
+	    (xhci->shared_hcd && xhci->shared_hcd->state != HC_STATE_SUSPENDED)) {
+		xhci_warn(xhci, "suspend rejected: primary state=%d dead=%d shared state=%d dead=%d\n",
+			  hcd->state, !!HCD_DEAD(hcd),
+			  xhci->shared_hcd ? xhci->shared_hcd->state : -1,
+			  xhci->shared_hcd ? !!HCD_DEAD(xhci->shared_hcd) : 0);
 		return -EINVAL;
+	}
 
 	/* Clear root port wake on bits if wakeup not allowed. */
 	xhci_disable_hub_port_wake(xhci, &xhci->usb3_rhub, do_wakeup);

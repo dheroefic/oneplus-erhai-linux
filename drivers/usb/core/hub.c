@@ -5871,8 +5871,8 @@ static void port_event(struct usb_hub *hub, int port1)
 				USB_PORT_FEAT_C_PORT_CONFIG_ERROR);
 	}
 
-	/* skip port actions that require the port to be powered on */
-	if (!pm_runtime_active(&port_dev->dev))
+	/* Do not re-enumerate or power-cycle a port assigned to another PHY. */
+	if (port_dev->ss_lanes_held || !pm_runtime_active(&port_dev->dev))
 		return;
 
 	/* skip port actions if ignore_event and early_stop are true */

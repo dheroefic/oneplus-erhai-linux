@@ -226,7 +226,10 @@ static void dwc3_qcom_interconnect_exit(struct dwc3_qcom *qcom)
 /* Only usable in contexts where the role can not change. */
 static bool dwc3_qcom_is_host(struct dwc3_qcom *qcom)
 {
-	return qcom->dwc.xhci;
+	struct platform_device *xhci = qcom->dwc.xhci;
+
+	/* The Erhai suspend helper unbinds the driver, leaving the device. */
+	return xhci && READ_ONCE(xhci->dev.driver) && platform_get_drvdata(xhci);
 }
 
 static enum usb_device_speed dwc3_qcom_read_usb2_speed(struct dwc3_qcom *qcom, int port_index)
@@ -239,6 +242,8 @@ static enum usb_device_speed dwc3_qcom_read_usb2_speed(struct dwc3_qcom *qcom, i
 	 * FIXME: Fix this layering violation.
 	 */
 	hcd = platform_get_drvdata(dwc->xhci);
+	if (!hcd || !hcd->self.root_hub)
+		return USB_SPEED_UNKNOWN;
 
 #ifdef CONFIG_USB
 	udev = usb_hub_find_child(hcd->self.root_hub, port_index + 1);
@@ -789,13 +794,9 @@ static int dwc3_qcom_pm_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	qcom->pm_suspended = false;
-
 	ret = dwc3_pm_resume(&qcom->dwc);
-	if (ret)
-		return ret;
-
-	return 0;
+	qcom->pm_suspended = false;
+	return ret;
 }
 
 static void dwc3_qcom_complete(struct device *dev)

@@ -113,6 +113,7 @@ struct usb_port {
 	u32 over_current_count;
 	u8 portnum;
 	u32 quirks;
+	bool ss_lanes_held; /* shared lanes assigned to an alternate mode */
 	unsigned int early_stop:1;
 	unsigned int ignore_event:1;
 	unsigned int is_superspeed:1;

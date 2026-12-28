@@ -1752,7 +1752,8 @@ void xhci_handle_command_timeout(struct work_struct *work)
 	if (TRB_FIELD_TO_TYPE(cmd_field3) == TRB_STOP_RING) {
 		struct xhci_virt_ep	*ep;
 
-		xhci_warn(xhci, "xHCI host not responding to stop endpoint command\n");
+		xhci_warn(xhci, "xHCI host not responding to stop endpoint command: slot=%u ep_index=%u USBSTS=%#x\n",
+			  TRB_TO_SLOT_ID(cmd_field3), TRB_TO_EP_INDEX(cmd_field3), usbsts);
 
 		ep = xhci_get_virt_ep(xhci, TRB_TO_SLOT_ID(cmd_field3),
 				      TRB_TO_EP_INDEX(cmd_field3));
