@@ -2610,6 +2610,7 @@ struct qmp_combo {
 	enum qmpphy_mode pending_mode;
 	enum qmpphy_mode typec_mode;
 	bool mux_pending;
+	bool handoff_active;
 };
 
 static void qmp_v3_dp_aux_init(struct qmp_combo *qmp);
@@ -2625,12 +2626,12 @@ static int qmp_v4_configure_dp_phy(struct qmp_combo *qmp);
 static void qmp_v8_dp_aux_init(struct qmp_combo *qmp);
 static int qmp_v8_configure_dp_clocks(struct qmp_combo *qmp);
 static int qmp_v8_configure_dp_phy(struct qmp_combo *qmp);
-static bool qmp_combo_retry_pending_mux(struct qmp_combo *qmp);
+static void qmp_combo_retry_pending_mux(struct qmp_combo *qmp);
 static int qmp_combo_apply_mode_locked(struct qmp_combo *qmp, enum qmpphy_mode new_mode);
 int erhai_dwc3_prepare_usb3_handoff(void);
 int erhai_dwc3_ss_root_port_power(bool on);
 bool erhai_dwc3_ss_root_port_held(void);
-void erhai_dwc3_recover_usb2_hub(void);
+unsigned int erhai_usb_session_generation(void);
 
 static inline void qphy_setbits(void __iomem *base, u32 offset, u32 val)
 {
@@ -4126,7 +4127,8 @@ err_assert_reset:
 err_disable_regulators:
 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
 err_decrement_count:
-	qmp->init_count--;
+	if (!force)
+		qmp->init_count--;
 
 	return ret;
 }
@@ -4138,7 +4140,7 @@ static int qmp_combo_com_exit(struct qmp_combo *qmp, bool force)
 	dev_info(qmp->dev, "erhai qmp: com_exit force=%d count=%u usb=%u dp=%u\n",
 		 force, qmp->init_count, qmp->usb_init_count, qmp->dp_init_count);
 
-	if (!force && --qmp->init_count)
+	if (!force && (!qmp->init_count || --qmp->init_count))
 		return 0;
 
 	reset_control_bulk_assert(cfg->num_resets, qmp->resets);
@@ -4151,42 +4153,61 @@ static int qmp_combo_com_exit(struct qmp_combo *qmp, bool force)
 	return 0;
 }
 
-static int qmp_combo_restore_typec_dp_mode(struct qmp_combo *qmp)
+/*
+ * Called with phy_mutex held. A hub disconnect can itself enter the PHY
+ * framework. Drop phy_mutex during USB work and recheck the requested
+ * mode and session before touching the shared COM block.
+ */
+static int qmp_combo_switch_mode(struct qmp_combo *qmp, enum qmpphy_mode mode)
 {
-	enum qmpphy_mode want, have;
-	int ret = 0;
+	unsigned int session = erhai_usb_session_generation();
+	int ret;
 
-	mutex_lock(&qmp->phy_mutex);
-	want = qmp->typec_mode;
-	have = qmp->qmpphy_mode;
-	mutex_unlock(&qmp->phy_mutex);
-
-	if (want != QMPPHY_MODE_DP_ONLY && want != QMPPHY_MODE_USB3DP)
-		return 0;
-	if (have == want)
-		return 0;
-
-	dev_info(qmp->dev,
-		 "erhai qmp: restoring Type-C DP mode %d after USB3 re-arm (was %d)\n",
-		 want, have);
-
-	if (want == QMPPHY_MODE_DP_ONLY)
-		erhai_dwc3_prepare_usb3_handoff();
-
-	mutex_lock(&qmp->phy_mutex);
-	ret = qmp_combo_apply_mode_locked(qmp, want);
-	mutex_unlock(&qmp->phy_mutex);
-	if (ret)
-		return ret;
-
-	if (want == QMPPHY_MODE_DP_ONLY) {
-		erhai_dwc3_ss_root_port_power(false);
-		erhai_dwc3_recover_usb2_hub();
-	} else {
-		erhai_dwc3_ss_root_port_power(true);
+	lockdep_assert_held(&qmp->phy_mutex);
+	if (qmp->handoff_active)
+		return -EAGAIN;
+	if (mode == QMPPHY_MODE_DP_ONLY && mode != qmp->qmpphy_mode &&
+	    !erhai_dwc3_ss_root_port_held()) {
+		qmp->handoff_active = true;
+		mutex_unlock(&qmp->phy_mutex);
+		ret = erhai_dwc3_prepare_usb3_handoff();
+		mutex_lock(&qmp->phy_mutex);
+		qmp->handoff_active = false;
+		if (!ret && (qmp->typec_mode != mode ||
+			     session != erhai_usb_session_generation()))
+			ret = -EAGAIN;
+		if (ret) {
+			dev_warn(qmp->dev, "erhai qmp: DP handoff aborted (%d) session=%u\n",
+				 ret, session);
+			return ret;
+		}
 	}
 
-	return 0;
+	ret = qmp_combo_apply_mode_locked(qmp, mode);
+	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY && qmp->init_count &&
+	    erhai_dwc3_ss_root_port_held() && session == erhai_usb_session_generation()) {
+		int power_ret;
+
+		qmp->handoff_active = true;
+		mutex_unlock(&qmp->phy_mutex);
+		power_ret = erhai_dwc3_ss_root_port_power(true);
+		mutex_lock(&qmp->phy_mutex);
+		qmp->handoff_active = false;
+		if (!ret)
+			ret = power_ret;
+	}
+	return ret;
+}
+
+static int qmp_combo_restore_typec_dp_mode(struct qmp_combo *qmp)
+{
+	enum qmpphy_mode want;
+
+	guard(mutex)(&qmp->phy_mutex);
+	want = qmp->typec_mode;
+	if (want != QMPPHY_MODE_DP_ONLY && want != QMPPHY_MODE_USB3DP)
+		return 0;
+	return qmp_combo_switch_mode(qmp, want);
 }
 
 static int qmp_combo_dp_init_locked(struct qmp_combo *qmp)
@@ -4221,8 +4242,6 @@ static int qmp_combo_dp_init(struct phy *phy)
 static int qmp_combo_dp_exit(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
-	enum qmpphy_mode mode;
-	bool switched;
 
 	mutex_lock(&qmp->phy_mutex);
 
@@ -4250,18 +4269,8 @@ static int qmp_combo_dp_exit(struct phy *phy)
 	if (!qmp->dp_init_count)
 		qmp->dp_powered_on = false;
 
-	switched = qmp_combo_retry_pending_mux(qmp);
-	mode = qmp->qmpphy_mode;
-
+	qmp_combo_retry_pending_mux(qmp);
 	mutex_unlock(&qmp->phy_mutex);
-	if (switched) {
-		if (mode == QMPPHY_MODE_DP_ONLY) {
-			erhai_dwc3_ss_root_port_power(false);
-			erhai_dwc3_recover_usb2_hub();
-		} else {
-			erhai_dwc3_ss_root_port_power(true);
-		}
-	}
 
 	return 0;
 }
@@ -4287,8 +4296,11 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 	if (!qmp->dp_init_count) {
 		dev_info(qmp->dev, "erhai qmp: dp power_on without init — healing\n");
 		healed = qmp_combo_dp_init_locked(qmp);
-		if (healed)
+		if (healed) {
 			dev_err(qmp->dev, "erhai qmp: dp heal init failed: %d\n", healed);
+			mutex_unlock(&qmp->phy_mutex);
+			return healed;
+		}
 	}
 
 	qmp_combo_dp_serdes_init(qmp);
@@ -4317,8 +4329,6 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 static int qmp_combo_dp_power_off(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
-	enum qmpphy_mode mode;
-	bool switched;
 
 	mutex_lock(&qmp->phy_mutex);
 
@@ -4327,18 +4337,8 @@ static int qmp_combo_dp_power_off(struct phy *phy)
 
 	qmp->dp_powered_on = false;
 
-	switched = qmp_combo_retry_pending_mux(qmp);
-	mode = qmp->qmpphy_mode;
-
+	qmp_combo_retry_pending_mux(qmp);
 	mutex_unlock(&qmp->phy_mutex);
-	if (switched) {
-		if (mode == QMPPHY_MODE_DP_ONLY) {
-			erhai_dwc3_ss_root_port_power(false);
-			erhai_dwc3_recover_usb2_hub();
-		} else {
-			erhai_dwc3_ss_root_port_power(true);
-		}
-	}
 
 	return 0;
 }
@@ -4564,7 +4564,7 @@ static int qmp_combo_usb_exit(struct phy *phy)
 	 * up costs a few mW and keeps the soft reset working.
 	 *
 	 * A real SYSTEM suspend is different: qmp_combo_system_suspend()
-	 * resets init_count to 0 and the resume path deliberately runs a
+	 * releases the idle keep-alive and the resume path deliberately runs a
 	 * FULL com_init (regulators + reset pulse + pipe_clk), so the COM
 	 * block can be powered down for the sleep and must not keep a CX
 	 * vote. Only the runtime path keeps the block alive.
@@ -4671,19 +4671,15 @@ static int __maybe_unused qmp_combo_system_suspend(struct device *dev)
 	struct qmp_combo *qmp = dev_get_drvdata(dev);
 
 	/*
-	 * erhai: the COM keep-alive refcount is only valid across a RUNTIME
-	 * detach/attach (clocks gated, hardware still powered). A real SYSTEM
-	 * suspend also collapses the PHY power domains (gcc_usb3_phy_gdsc /
-	 * gcc_usb30_prim_gdsc are powered off by s2idle), so the "kept alive"
-	 * flag is stale after resume. Drop it here so the next phy_init runs
-	 * a FULL com_init (regulators + reset pulse + pipe_clk + COM regs)
-	 * instead of the refcount early-return — otherwise
-	 * qmp_combo_usb_power_on's PHYSTATUS poll times out on resume and
-	 * dwc3_qcom_pm_resume fails with -110 (observed on the first real
-	 * s2idle run, 2026-09-16).
+	 * A runtime keep-alive owns real clock and regulator references.
+	 * Release it before power collapse so the first phy_init fully
+	 * reprograms COM. Never discard a live client's reference.
 	 */
 	mutex_lock(&qmp->phy_mutex);
-	qmp->init_count = 0;
+	if (qmp->init_count && !qmp->usb_init_count && !qmp->dp_init_count) {
+		qmp_combo_com_exit(qmp, true);
+		qmp->init_count = 0;
+	}
 	mutex_unlock(&qmp->phy_mutex);
 
 	return 0;
@@ -5082,85 +5078,81 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 	return 0;
 }
 
+static int qmp_combo_start_mode_locked(struct qmp_combo *qmp, enum qmpphy_mode mode)
+{
+	int ret;
+
+	qmp->qmpphy_mode = mode;
+	ret = qmp_combo_com_init(qmp, true);
+	if (ret)
+		return ret;
+
+	/* Clients retain their own PHY references across the COM reset. */
+	if (mode != QMPPHY_MODE_DP_ONLY) {
+		ret = qmp_combo_usb_power_on(qmp->usb_phy);
+		if (ret) {
+			qmp_combo_com_exit(qmp, true);
+			return ret;
+		}
+	}
+	if (mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_init_count)
+		qmp->cfg->dp_aux_init(qmp);
+
+	return 0;
+}
+
 static int qmp_combo_apply_mode_locked(struct qmp_combo *qmp, enum qmpphy_mode new_mode)
 {
-	const struct qmp_phy_cfg *cfg = qmp->cfg;
-	int ret = 0;
+	enum qmpphy_mode old_mode = qmp->qmpphy_mode;
+	unsigned int count = qmp->init_count;
+	int ret;
 
-	if (new_mode == qmp->qmpphy_mode) {
+	if (new_mode == old_mode) {
 		qmp->mux_pending = false;
 		return 0;
 	}
 
 	dev_info(qmp->dev, "erhai qmp: switching from qmpphy mode %d to %d\n",
-		 qmp->qmpphy_mode, new_mode);
-
-	qmp->qmpphy_mode = new_mode;
-	qmp->mux_pending = false;
-
-	if (!qmp->init_count)
+		 old_mode, new_mode);
+	if (!count) {
+		qmp->qmpphy_mode = new_mode;
+		qmp->mux_pending = false;
 		return 0;
+	}
 
 	if (qmp->usb_init_count)
 		qmp_combo_usb_power_off(qmp->usb_phy);
-
 	if (qmp->dp_init_count)
 		writel(DP_PHY_PD_CTL_PSR_PWRDN, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
 
 	qmp_combo_com_exit(qmp, true);
-
-	/* Now everything's powered down, power up the right PHYs */
-	ret = qmp_combo_com_init(qmp, true);
+	ret = qmp_combo_start_mode_locked(qmp, new_mode);
 	if (ret) {
-		dev_err(qmp->dev, "erhai qmp: com_init failed during mux switch: %d\n",
-			ret);
+		dev_err(qmp->dev, "erhai qmp: mode %d failed (%d), restoring %d\n",
+			new_mode, ret, old_mode);
+		qmp->init_count = count;
+		if (qmp_combo_start_mode_locked(qmp, old_mode)) {
+			qmp->init_count = 0;
+			dev_err(qmp->dev, "erhai qmp: failed to restore previous mode\n");
+		}
 		return ret;
 	}
-
-	/*
-	 * erhai: do NOT steal usb_init_count here (vendor hack).
-	 * The dwc3 host keeps its phy reference; stealing made the
-	 * later usb_exit underflow the count and run an extra full
-	 * com teardown (reset asserts, regulators off) while DP was
-	 * still winding down -> dwc3 island death on every
-	 * DP-active detach. The clients own their counts.
-	 */
-
-	if (new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_USB3_ONLY) {
-		ret = qmp_combo_usb_power_on(qmp->usb_phy);
-		if (ret)
-			dev_err(qmp->dev, "erhai qmp: USB3 power_on failed: %d\n",
-				ret);
-	}
-
-	if (new_mode == QMPPHY_MODE_DP_ONLY || new_mode == QMPPHY_MODE_USB3DP) {
-		if (qmp->dp_init_count)
-			cfg->dp_aux_init(qmp);
-	}
-
-	return ret;
+	qmp->mux_pending = false;
+	return 0;
 }
 
-static bool qmp_combo_retry_pending_mux(struct qmp_combo *qmp)
+static void qmp_combo_retry_pending_mux(struct qmp_combo *qmp)
 {
 	int ret;
 
-	if (!qmp->mux_pending)
-		return false;
-
-	if (qmp->dp_powered_on || qmp->dp_init_count)
-		return false;
+	if (!qmp->mux_pending || qmp->dp_powered_on || qmp->dp_init_count)
+		return;
 
 	dev_info(qmp->dev, "erhai qmp: applying delayed mux switch to mode %d\n",
 		 qmp->pending_mode);
-	ret = qmp_combo_apply_mode_locked(qmp, qmp->pending_mode);
-	if (ret) {
-		dev_err(qmp->dev, "erhai qmp: delayed mux switch failed: %d\n",
-			ret);
-		return false;
-	}
-
-	return true;
+	ret = qmp_combo_switch_mode(qmp, qmp->pending_mode);
+	if (ret)
+		dev_err(qmp->dev, "erhai qmp: delayed mux switch failed: %d\n", ret);
 }
 
 static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
@@ -5197,46 +5189,26 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 		new_mode = QMPPHY_MODE_USB3_ONLY;
 	}
 
-	WRITE_ONCE(qmp->typec_mode, new_mode);
-
-	/*
-	 * Four-lane DisplayPort reuses the SuperSpeed pairs. Stop USB3
-	 * transfers while the PHY is still powered so xHCI can complete
-	 * Stop Endpoint before those lanes disappear. USB2 stays up.
-	 */
-	if (new_mode == QMPPHY_MODE_DP_ONLY &&
-	    READ_ONCE(qmp->qmpphy_mode) != QMPPHY_MODE_DP_ONLY)
-		erhai_dwc3_prepare_usb3_handoff();
-
 	mutex_lock(&qmp->phy_mutex);
-
-	if (new_mode == qmp->qmpphy_mode) {
-		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
-		qmp->mux_pending = false;
+	WRITE_ONCE(qmp->typec_mode, new_mode);
+	qmp->mux_pending = false;
+	if (qmp->handoff_active) {
 		mutex_unlock(&qmp->phy_mutex);
-		return 0;
+		return -EAGAIN;
 	}
-
-	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
+	if (new_mode != qmp->qmpphy_mode &&
+	    qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
 		dev_info(qmp->dev,
 			 "erhai qmp: DP PHY is still in use, delaying switch to %d\n",
 			 new_mode);
 		qmp->pending_mode = new_mode;
 		qmp->mux_pending = true;
 		mutex_unlock(&qmp->phy_mutex);
-		return 0;
+		return new_mode == QMPPHY_MODE_DP_ONLY ? -EAGAIN : 0;
 	}
 
-	ret = qmp_combo_apply_mode_locked(qmp, new_mode);
+	ret = qmp_combo_switch_mode(qmp, new_mode);
 	mutex_unlock(&qmp->phy_mutex);
-	if (!ret) {
-		if (new_mode == QMPPHY_MODE_DP_ONLY) {
-			erhai_dwc3_ss_root_port_power(false);
-			erhai_dwc3_recover_usb2_hub();
-		} else {
-			erhai_dwc3_ss_root_port_power(true);
-		}
-	}
 	return ret;
 }
 
@@ -5578,8 +5550,7 @@ unsigned int qmp_combo_dp_lanes(void)
 {
 	struct qmp_combo *qmp = erhai_qmp_instance;
 
-	if (qmp && (READ_ONCE(qmp->typec_mode) == QMPPHY_MODE_DP_ONLY ||
-		    READ_ONCE(qmp->qmpphy_mode) == QMPPHY_MODE_DP_ONLY))
+	if (qmp && READ_ONCE(qmp->qmpphy_mode) == QMPPHY_MODE_DP_ONLY)
 		return 4;
 
 	return 2;
