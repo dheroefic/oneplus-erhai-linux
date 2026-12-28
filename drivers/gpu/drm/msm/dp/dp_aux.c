@@ -5,6 +5,7 @@
 
 #include <linux/delay.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/phy/phy.h>
 #include <drm/drm_print.h>
 
@@ -29,6 +30,7 @@ struct msm_dp_aux_private {
 
 	struct mutex mutex;
 	struct completion comp;
+	unsigned long retry_after;
 
 	enum msm_dp_aux_err aux_error_num;
 	u32 retry_cnt;
@@ -186,11 +188,21 @@ static ssize_t msm_dp_aux_write(struct msm_dp_aux_private *aux,
 	return len;
 }
 
+static bool msm_dp_aux_retry_pending(struct msm_dp_aux_private *aux)
+{
+	return aux->retry_after && time_before(jiffies, aux->retry_after);
+}
+
 static ssize_t msm_dp_aux_cmd_fifo_tx(struct msm_dp_aux_private *aux,
 			      struct drm_dp_aux_msg *msg)
 {
 	ssize_t ret;
 	unsigned long time_left;
+
+	/* Also cover the extra segment and offset writes for EDID reads. */
+	if (msm_dp_aux_retry_pending(aux))
+		return -ETIMEDOUT;
+	aux->retry_after = 0;
 
 	reinit_completion(&aux->comp);
 
@@ -200,8 +212,23 @@ static ssize_t msm_dp_aux_cmd_fifo_tx(struct msm_dp_aux_private *aux,
 
 	time_left = wait_for_completion_timeout(&aux->comp,
 						msecs_to_jiffies(250));
-	if (!time_left)
+	if (!time_left) {
+		/*
+		 * A missing completion can stall hotplug under the display
+		 * locks. DRM retries a DPCD request up to 32 times before
+		 * the display driver retries the whole probe. Let those
+		 * immediate retries fail quickly, then allow another probe.
+		 * A sink replying DEFER or NACK still gets normal retries.
+		 */
+		if (!aux->is_edp) {
+			aux->retry_after = jiffies + msecs_to_jiffies(100);
+			dev_warn_ratelimited(aux->dev,
+					     "DP AUX completion timeout at %#x, HPD=%u\n",
+					     msg->address,
+					     msm_dp_aux_is_link_connected(&aux->msm_dp_aux));
+		}
 		return -ETIMEDOUT;
+	}
 
 	return ret;
 }
@@ -390,6 +417,11 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
 		goto exit;
 	}
 
+	if (msm_dp_aux_retry_pending(aux)) {
+		ret = -ETIMEDOUT;
+		goto exit;
+	}
+
 	msm_dp_aux_update_offset_and_segment(aux, msg);
 	msm_dp_aux_transfer_helper(aux, msg, true);
 
@@ -532,6 +564,7 @@ void msm_dp_aux_init(struct drm_dp_aux *msm_dp_aux)
 
 	msm_dp_aux_enable(aux);
 	aux->retry_cnt = 0;
+	aux->retry_after = 0;
 	aux->initted = true;
 
 	mutex_unlock(&aux->mutex);

@@ -428,22 +428,25 @@ end:
  *
  * Prepare DP PHY for the AUX transactions to succeed.
  *
- * Returns: true if this call has initliazed the PHY and false if the PHY has
- * already been setup beforehand.
+ * Returns: 1 for a new PHY reference, 0 if already initialized, or an error.
  */
-static bool msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
+static int msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
 {
+	int ret;
+
 	drm_dbg_dp(dp->drm_dev, "type=%d core_init=%d phy_init=%d\n",
 		dp->msm_dp_display.connector_type, dp->core_initialized,
 		dp->phy_initialized);
 
 	if (!dp->phy_initialized) {
-		msm_dp_ctrl_phy_init(dp->ctrl);
+		ret = msm_dp_ctrl_phy_init(dp->ctrl);
+		if (ret)
+			return ret;
 		dp->phy_initialized = true;
-		return true;
+		return 1;
 	}
 
-	return false;
+	return 0;
 }
 
 static void msm_dp_display_host_phy_exit(struct msm_dp_display_private *dp)
@@ -506,7 +509,7 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
 	return 0;
 }
 
-static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+static int msm_dp_hpd_plug_locked(struct msm_dp_display_private *dp)
 {
 	int ret = 0;
 	struct platform_device *pdev = dp->msm_dp_display.pdev;
@@ -515,7 +518,7 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 			dp->msm_dp_display.connector_type,
 			dp->link->sink_count);
 
-	guard(mutex)(&dp->plugged_lock);
+	lockdep_assert_held(&dp->plugged_lock);
 
 	/*
 	 * erhai: one plug session owns exactly one runtime-PM reference.  The
@@ -534,11 +537,11 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 		dp->plug_ref = true;
 	}
 
-	msm_dp_aux_enable_xfers(dp->aux, true);
-
-	msm_dp_display_host_phy_init(dp);
-
-	ret = msm_dp_display_process_hpd_high(dp);
+	ret = msm_dp_display_host_phy_init(dp);
+	if (ret >= 0) {
+		msm_dp_aux_enable_xfers(dp->aux, true);
+		ret = msm_dp_display_process_hpd_high(dp);
+	}
 
 	drm_dbg_dp(dp->drm_dev, "After, type=%d sink_count=%d\n",
 			dp->msm_dp_display.connector_type,
@@ -549,7 +552,7 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 	if (ret && !dp->msm_dp_display.is_edp &&
 	    dp->hpd_retry_count < DP_HPD_PLUG_RETRY_MAX) {
 		dp->hpd_retry_count++;
-		mod_delayed_work(system_wq, &dp->hpd_retry_work,
+		mod_delayed_work(system_freezable_wq, &dp->hpd_retry_work,
 				 msecs_to_jiffies(DP_HPD_PLUG_RETRY_MS));
 	} else if (!ret) {
 		dp->hpd_retry_count = 0;
@@ -557,6 +560,12 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 
 	return ret;
 };
+
+static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
+{
+	guard(mutex)(&dp->plugged_lock);
+	return msm_dp_hpd_plug_locked(dp);
+}
 
 static void msm_dp_hpd_retry_work(struct work_struct *work)
 {
@@ -566,10 +575,11 @@ static void msm_dp_hpd_retry_work(struct work_struct *work)
 	struct drm_connector *connector = dp->msm_dp_display.connector;
 	int ret;
 
-	if (!dp->plug_ref)
-		return;
-
-	ret = msm_dp_hpd_plug_handle(dp);
+	scoped_guard(mutex, &dp->plugged_lock) {
+		if (!dp->plug_ref || !dp->hpd_retry_count)
+			return;
+		ret = msm_dp_hpd_plug_locked(dp);
+	}
 	if (!ret && connector && dp->drm_dev)
 		drm_kms_helper_connector_hotplug_event(connector);
 }
@@ -592,6 +602,7 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 {
 	struct platform_device *pdev = dp->msm_dp_display.pdev;
 
+	guard(mutex)(&dp->plugged_lock);
 	dp->panel->video_test = false;
 
 	cancel_delayed_work(&dp->hpd_retry_work);
@@ -603,7 +614,6 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 			dp->msm_dp_display.connector_type,
 			dp->link->sink_count);
 
-	guard(mutex)(&dp->plugged_lock);
 	if (!dp->plugged) {
 		/*
 		 * erhai: the runtime-PM reference taken by the plug path is
@@ -798,7 +808,10 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 		return -ENOTCONN;
 
 	if (!msm_dp_display->power_on) {
-		msm_dp_display_host_phy_init(dp);
+		rc = msm_dp_display_host_phy_init(dp);
+		if (rc < 0)
+			return rc;
+		msm_dp_aux_enable_xfers(dp->aux, true);
 		force_link_train = true;
 	}
 
@@ -1101,7 +1114,12 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 		return status;
 	}
 
-	phy_deinit = msm_dp_display_host_phy_init(priv);
+	ret = msm_dp_display_host_phy_init(priv);
+	if (ret < 0) {
+		pm_runtime_put_sync(&dp->pdev->dev);
+		return priv->plug_ref ? connector_status_connected : status;
+	}
+	phy_deinit = ret > 0;
 
 	msm_dp_aux_enable_xfers(priv->aux, true);
 
@@ -1508,6 +1526,15 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
 	if (dp->msm_dp_display.is_edp) {
 		msm_dp_display_host_phy_exit(dp);
 		msm_dp_aux_hpd_disable(dp->aux);
+	} else if (dp->phy_initialized && !dp->msm_dp_display.power_on) {
+		/*
+		 * An HPD pulse after the last modeset can leave an AUX-only PHY
+		 * reference across force_suspend. Release it before the shared
+		 * USB/DP block loses power. The next plug, detect or modeset
+		 * will acquire a fresh reference.
+		 */
+		msm_dp_aux_enable_xfers(dp->aux, false);
+		msm_dp_display_host_phy_exit(dp);
 	}
 	msm_dp_display_host_deinit(dp);
 
@@ -1528,8 +1555,15 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
 	 */
 	msm_dp_display_host_init(dp);
 	if (dp->msm_dp_display.is_edp) {
+		int ret;
+
 		msm_dp_aux_hpd_enable(dp->aux);
-		msm_dp_display_host_phy_init(dp);
+		ret = msm_dp_display_host_phy_init(dp);
+		if (ret < 0) {
+			msm_dp_aux_hpd_disable(dp->aux);
+			msm_dp_display_host_deinit(dp);
+			return ret;
+		}
 	}
 
 	enable_irq(dp->irq);
