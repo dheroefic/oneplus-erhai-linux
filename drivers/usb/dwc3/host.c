@@ -242,8 +242,10 @@ int dwc3_host_init(struct dwc3 *dwc)
 		device_init_wakeup(&xhci->dev, true);
 	}
 
+	erhai_dwc3_publish_xhci(&xhci->dev);
 	return 0;
 err:
+	dwc->xhci = NULL;
 	platform_device_put(xhci);
 	return ret;
 }
@@ -287,6 +289,7 @@ void dwc3_host_exit(struct dwc3 *dwc)
 
 	dev_info(dwc->dev, "erhai hexit: pre-unreg GHWPARAMS0=%#x\n",
 		 dwc3_readl(dwc, DWC3_GHWPARAMS0));
+	erhai_dwc3_publish_xhci(NULL);
 	platform_device_unregister(dwc->xhci);
 	dev_info(dwc->dev, "erhai hexit: post-unreg GHWPARAMS0=%#x\n",
 		 dwc3_readl(dwc, DWC3_GHWPARAMS0));

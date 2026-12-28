@@ -611,6 +611,7 @@ void dwc3_drd_exit(struct dwc3 *dwc)
 	case DWC3_GCTL_PRTCAP_HOST:
 		dwc3_host_exit(dwc);
 		if (dwc->xhci) {
+			erhai_dwc3_publish_xhci(NULL);
 			platform_device_unregister(dwc->xhci);
 			dwc->xhci = NULL;
 		}

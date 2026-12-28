@@ -218,7 +218,7 @@ int qmp_combo_usb3_rearm(void);
 int erhai_dwc3_prepare_usb3_handoff(void);
 int erhai_dwc3_ss_root_port_power(bool on);
 bool erhai_dwc3_ss_root_port_held(void);
-void erhai_dwc3_recover_usb2_hub(void);
+
 
 static void erhai_qmp_rearm(struct dwc3 *dwc)
 {
@@ -232,124 +232,83 @@ static void erhai_qmp_rearm(struct dwc3 *dwc)
 	}
 }
 
-static bool erhai_usb3_dev_unsettled(struct usb_device *udev)
-{
-	struct usb_host_config *cfg;
-	struct usb_device *child;
-	int port1, i;
-
-	if (!udev)
-		return false;
-
-	cfg = udev->actconfig;
-	if (!cfg)
-		return true;
-
-	for (i = 0; i < cfg->desc.bNumInterfaces; i++) {
-		struct usb_interface *intf = cfg->interface[i];
-
-		if (intf && !READ_ONCE(intf->dev.driver))
-			return true;
-	}
-
-	usb_hub_for_each_child(udev, port1, child) {
-		if (erhai_usb3_dev_unsettled(child))
-			return true;
-	}
-
-	return false;
-}
-
-static bool erhai_usb3_children_unsettled(struct usb_device *rhdev)
-{
-	struct usb_device *child;
-	int port1;
-
-	if (!rhdev)
-		return false;
-
-	usb_hub_for_each_child(rhdev, port1, child) {
-		if (erhai_usb3_dev_unsettled(child))
-			return true;
-	}
-
-	return false;
-}
-
-static bool erhai_usb_dev_is_hub(struct usb_device *udev)
-{
-	if (!udev)
-		return false;
-
-	if (udev->descriptor.bDeviceClass == USB_CLASS_HUB)
-		return true;
-
-	/* Hub class can live on the interface until the hub driver binds. */
-	return udev->maxchild > 0;
-}
-
-static bool erhai_usb2_dock_hub_present(struct usb_device *hs_rhdev)
-{
-	struct usb_device *child;
-	int port1;
-
-	if (!hs_rhdev)
-		return false;
-
-	usb_hub_for_each_child(hs_rhdev, port1, child) {
-		if (erhai_usb_dev_is_hub(child))
-			return true;
-		/*
-		 * A just-enumerated device may still report class 0. Treat an
-		 * unbound USB2 child as a possible dock hub so the SuperSpeed
-		 * side has time to appear.
-		 */
-		if (!child->actconfig)
-			return true;
-	}
-
-	return false;
-}
-
-static struct usb_hcd *erhai_dwc3_primary_hcd(struct dwc3 *dwc)
-{
-	if (!dwc || !dwc->xhci || !dwc->xhci->dev.driver)
-		return NULL;
-
-	return dev_get_drvdata(&dwc->xhci->dev);
-}
-
+/*
+ * Pin the platform device across hot unplug. The driver lock also
+ * serializes the HCD lookup against userspace unbind and re-probe.
+ */
+static DEFINE_MUTEX(erhai_xhci_lock);
+static struct device *erhai_xhci;
 static bool erhai_ss_port_held;
-static bool erhai_usb2_hub_before_handoff;
+
+void erhai_dwc3_publish_xhci(struct device *dev)
+{
+	mutex_lock(&erhai_xhci_lock);
+	erhai_xhci = dev;
+	WRITE_ONCE(erhai_ss_port_held, false);
+	mutex_unlock(&erhai_xhci_lock);
+}
 
 int erhai_dwc3_ss_root_port_power(bool on)
 {
-	struct dwc3 *dwc = erhai_dwc3_dev;
-	struct usb_hcd *hcd, *ss_hcd;
+	struct usb_hcd *hcd, *ss;
 	struct usb_device *rhdev;
-	int port1, ret = 0;
+	struct device *dev;
+	unsigned int session = erhai_usb_session_generation();
+	unsigned long start = jiffies;
+	int ret = 0;
 
-	hcd = erhai_dwc3_primary_hcd(dwc);
-	if (!hcd)
-		return 0;
+	mutex_lock(&erhai_xhci_lock);
+	dev = get_device(erhai_xhci);
+	mutex_unlock(&erhai_xhci_lock);
+	if (!dev)
+		return erhai_dwc3_host_active() && !on ? -EAGAIN : 0;
 
-	ss_hcd = hcd->shared_hcd ? hcd->shared_hcd : NULL;
-	if (!ss_hcd || !ss_hcd->self.root_hub)
-		return 0;
-
-	rhdev = ss_hcd->self.root_hub;
-	for (port1 = 1; port1 <= rhdev->maxchild; port1++) {
-		int r = usb_hub_port_set_power(rhdev, port1, on);
-
-		if (r && !ret)
-			ret = r;
+	/* A DP callback may already own a PHY lock needed by host teardown. */
+	if (!device_trylock(dev)) {
+		ret = -EAGAIN;
+		goto put;
+	}
+	hcd = dev->driver ? dev_get_drvdata(dev) : NULL;
+	ss = hcd ? hcd->shared_hcd : NULL;
+	if (!ss || !ss->self.root_hub || HCD_DEAD(hcd) || HCD_DEAD(ss)) {
+		ret = -ENODEV;
+		goto unlock;
 	}
 
-	WRITE_ONCE(erhai_ss_port_held, !on);
-	if (dwc)
-		dev_info(dwc->dev,
-			 "erhai usb3: SuperSpeed root port power %s (%d)\n",
-			 on ? "on" : "off", ret);
+	/* Erhai has one USB-C connector with one SuperSpeed root port. */
+	rhdev = ss->self.root_hub;
+	if (rhdev->maxchild != 1) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	if (on && !READ_ONCE(erhai_ss_port_held))
+		goto unlock;
+
+	ret = usb_hub_ss_port_set_enabled(rhdev, 1, on);
+	mutex_lock(&erhai_xhci_lock);
+	if (erhai_xhci != dev)
+		ret = -EAGAIN;
+	else if (!ret)
+		WRITE_ONCE(erhai_ss_port_held, !on);
+	mutex_unlock(&erhai_xhci_lock);
+
+	if (!ret && !on && session != erhai_usb_session_generation()) {
+		/* A newer role request invalidated this handoff. Restore only
+		 * the port on the same controller, while it is still pinned.
+		 */
+		ret = usb_hub_ss_port_set_enabled(rhdev, 1, true);
+		if (!ret) {
+			WRITE_ONCE(erhai_ss_port_held, false);
+			ret = -EAGAIN;
+		}
+	}
+	dev_info(dev, "erhai usb3: SuperSpeed root port %s (%d) session=%u elapsed=%ums\n",
+		 on ? "enabled" : "drained and disabled", ret, session,
+		 jiffies_to_msecs(jiffies - start));
+unlock:
+	device_unlock(dev);
+put:
+	put_device(dev);
 	return ret;
 }
 
@@ -362,95 +321,9 @@ EXPORT_SYMBOL_GPL(erhai_dwc3_ss_root_port_power);
 
 int erhai_dwc3_prepare_usb3_handoff(void)
 {
-	struct dwc3 *dwc = erhai_dwc3_dev;
-	struct usb_hcd *hcd, *ss_hcd;
-	struct usb_device *hs_rhdev;
-	unsigned long deadline;
-
-	hcd = erhai_dwc3_primary_hcd(dwc);
-	if (!hcd)
-		return 0;
-
-	hs_rhdev = hcd->self.root_hub;
-	ss_hcd = hcd->shared_hcd ? hcd->shared_hcd : NULL;
-	if (!ss_hcd || !ss_hcd->self.root_hub)
-		return 0;
-
-	/*
-	 * Four-lane DP reuses the SuperSpeed pairs. On reconnect the USB2
-	 * dock hub often appears first. Wait until that hub is bound, or
-	 * until it disconnects. Do not unconfigure the SuperSpeed companion
-	 * hub: on this dock that resets the USB2 hub as well.
-	 */
-	erhai_usb2_hub_before_handoff = erhai_usb2_dock_hub_present(hs_rhdev);
-	deadline = jiffies + msecs_to_jiffies(2000);
-	while (erhai_usb2_hub_before_handoff &&
-	       erhai_usb3_children_unsettled(hs_rhdev) &&
-	       time_before(jiffies, deadline))
-		msleep(50);
-
-	if (erhai_usb2_hub_before_handoff &&
-	    erhai_usb3_children_unsettled(hs_rhdev))
-		dev_info(dwc->dev,
-			 "erhai usb3: USB2 hub wait expired before DP lane handoff\n");
-
-	dev_info(dwc->dev,
-		 "erhai usb3: powering off SuperSpeed root port before DP lane handoff\n");
-	erhai_dwc3_ss_root_port_power(false);
-	/* Give the SuperSpeed disconnect time to finish while USB2 stays up. */
-	msleep(50);
-	return 0;
+	return erhai_dwc3_ss_root_port_power(false);
 }
 EXPORT_SYMBOL_GPL(erhai_dwc3_prepare_usb3_handoff);
-
-void erhai_dwc3_recover_usb2_hub(void)
-{
-	struct dwc3 *dwc = erhai_dwc3_dev;
-	struct usb_hcd *hcd;
-	struct usb_device *hs_rhdev;
-	unsigned long deadline;
-	int port1, ret;
-
-	if (!erhai_usb2_hub_before_handoff)
-		return;
-
-	hcd = erhai_dwc3_primary_hcd(dwc);
-	if (!hcd || !hcd->self.root_hub)
-		return;
-
-	hs_rhdev = hcd->self.root_hub;
-	if (erhai_usb2_dock_hub_present(hs_rhdev))
-		return;
-
-	dev_info(dwc->dev,
-		 "erhai usb3: USB2 hub dropped across DP handoff, bouncing root port\n");
-
-	for (port1 = 1; port1 <= hs_rhdev->maxchild; port1++) {
-		ret = usb_hub_port_set_power(hs_rhdev, port1, false);
-		if (ret)
-			dev_info(dwc->dev,
-				 "erhai usb3: USB2 root port power off failed (%d)\n",
-				 ret);
-	}
-	msleep(150);
-	for (port1 = 1; port1 <= hs_rhdev->maxchild; port1++) {
-		ret = usb_hub_port_set_power(hs_rhdev, port1, true);
-		if (ret)
-			dev_info(dwc->dev,
-				 "erhai usb3: USB2 root port power on failed (%d)\n",
-				 ret);
-	}
-
-	deadline = jiffies + msecs_to_jiffies(2000);
-	while (!erhai_usb2_dock_hub_present(hs_rhdev) &&
-	       time_before(jiffies, deadline))
-		msleep(50);
-
-	if (!erhai_usb2_dock_hub_present(hs_rhdev))
-		dev_info(dwc->dev,
-			 "erhai usb3: USB2 hub did not return after root port bounce\n");
-}
-EXPORT_SYMBOL_GPL(erhai_dwc3_recover_usb2_hub);
 
 static int erhai_dwc3_host_ready(struct dwc3 *dwc)
 {
@@ -803,7 +676,7 @@ void dwc3_set_mode(struct dwc3 *dwc, u32 mode)
 	dwc->desired_dr_role = mode;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
-	if (mode == DWC3_GCTL_PRTCAP_HOST)
+	if (mode == DWC3_GCTL_PRTCAP_HOST || mode != READ_ONCE(dwc->current_dr_role))
 		erhai_usb_session_bump();
 
 	if (erhai_suspend_guard)
@@ -2197,6 +2070,7 @@ static void dwc3_core_exit_mode(struct dwc3 *dwc)
 	case USB_DR_MODE_HOST:
 		dwc3_host_exit(dwc);
 		if (dwc->xhci) {
+			erhai_dwc3_publish_xhci(NULL);
 			platform_device_unregister(dwc->xhci);
 			dwc->xhci = NULL;
 		}
