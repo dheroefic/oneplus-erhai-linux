@@ -6,6 +6,7 @@
 #include <linux/auxiliary_bus.h>
 #include <linux/bitfield.h>
 #include <linux/cleanup.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
@@ -174,7 +175,7 @@ static int pmic_glink_altmode_request(struct pmic_glink_altmode *altmode, u32 cm
 	return 0;
 }
 
-static void pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
+static int pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
 					 struct pmic_glink_altmode_port *port,
 					 u8 mode, bool hpd_state,
 					 bool hpd_irq)
@@ -197,8 +198,10 @@ static void pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
 	port->state.mode = TYPEC_MODAL_STATE(mode);
 
 	ret = typec_mux_set(port->typec_mux, &port->state);
-	if (ret)
+	if (ret) {
 		dev_err(altmode->dev, "failed to switch mux to DP: %d\n", ret);
+		return ret;
+	}
 
 	port->retimer_state.alt = &port->dp_alt;
 	port->retimer_state.data = &dp_data;
@@ -207,6 +210,7 @@ static void pmic_glink_altmode_enable_dp(struct pmic_glink_altmode *altmode,
 	ret = typec_retimer_set(port->typec_retimer, &port->retimer_state);
 	if (ret)
 		dev_err(altmode->dev, "failed to setup retimer to DP: %d\n", ret);
+	return ret;
 }
 
 static void pmic_glink_altmode_enable_tbt(struct pmic_glink_altmode *altmode,
@@ -373,10 +377,35 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
 		if (alt_port->mux_ctrl == MUX_CTRL_STATE_NO_CONN) {
 			pmic_glink_altmode_safe(altmode, alt_port);
 		} else {
-			pmic_glink_altmode_enable_dp(altmode, alt_port,
-						     alt_port->mode,
-						     alt_port->hpd_state,
-						     alt_port->hpd_irq);
+			u8 mode = alt_port->mode;
+			u8 mux = alt_port->mux_ctrl;
+			enum typec_orientation orientation = alt_port->orientation;
+			int attempt;
+
+			/* A role switch can overlap the first DP notification.
+			 * Keep the retry within this work item's lifetime and
+			 * let a newer notification take over on detach/replug.
+			 */
+			for (attempt = 0; ; attempt++) {
+				ret = pmic_glink_altmode_enable_dp(altmode, alt_port, mode,
+								  alt_port->hpd_state,
+								  alt_port->hpd_irq);
+				if ((ret != -EAGAIN && ret != -EBUSY) || attempt == 2)
+					break;
+				msleep(100);
+				if (work_pending(work) || alt_port->svid != USB_TYPEC_DP_SID ||
+				    alt_port->mux_ctrl != mux || alt_port->mode != mode ||
+				    alt_port->orientation != orientation)
+					goto ack;
+			}
+			if (ret || work_pending(work) || alt_port->mux_ctrl != mux ||
+			    alt_port->svid != USB_TYPEC_DP_SID || alt_port->mode != mode ||
+			    alt_port->orientation != orientation) {
+				if (!alt_port->hpd_state)
+					drm_aux_hpd_bridge_notify(&alt_port->bridge->dev,
+								  connector_status_disconnected);
+				goto ack;
+			}
 		}
 
 		if (alt_port->hpd_state)
@@ -400,6 +429,7 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
 		pmic_glink_altmode_safe(altmode, alt_port);
 	}
 
+ack:
 	ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_ACK, alt_port->index);
 	if (ret)
 		dev_err(altmode->dev, "erhai altmode: PAN ACK request failed: %d\n", ret);
