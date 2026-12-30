@@ -825,6 +825,11 @@ bool msm_dsi_phy_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
 	return phy->cfg->ops.set_continuous_clock(phy, enable);
 }
 
+bool msm_dsi_phy_restore_slave_pll(struct msm_dsi_phy *phy)
+{
+	return phy->cfg->restore_slave_pll;
+}
+
 void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
 {
 	if (phy->cfg->ops.save_pll_state) {
