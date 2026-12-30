@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/soc/qcom/geni-se.h>
@@ -87,8 +88,16 @@ struct geni_spi_desc {
 	int (*power_off)(struct geni_se *se);
 };
 
+/*
+ * Keep the SM8750 system low-power domain (4400 us exit latency) out
+ * while GPI DMA is in flight, without excluding the cluster state
+ * (1983 us). The limit is released after each prepared message.
+ */
+#define SPI_GENI_GPI_QOS_US	2000
+
 struct spi_geni_master {
 	struct geni_se se;
+	struct pm_qos_request pm_qos;
 	struct device *dev;
 	u32 tx_fifo_depth;
 	u32 fifo_width_bits;
@@ -567,12 +576,34 @@ static int spi_geni_prepare_message(struct spi_controller *spi,
 		return ret;
 
 	case GENI_GPI_DMA:
-		/* nothing to do for GPI DMA */
+		/*
+		 * GPI transfers between the SE FIFO and DDR can run while
+		 * every CPU waits idle for the completion interrupt.
+		 */
+		cpu_latency_qos_update_request(&mas->pm_qos, SPI_GENI_GPI_QOS_US);
 		return 0;
 	}
 
 	dev_err(mas->dev, "Mode not supported %d", mas->cur_xfer_mode);
 	return -EINVAL;
+}
+
+static int spi_geni_unprepare_message(struct spi_controller *spi,
+				      struct spi_message *spi_msg)
+{
+	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+
+	if (mas->cur_xfer_mode == GENI_GPI_DMA)
+		cpu_latency_qos_update_request(&mas->pm_qos, PM_QOS_DEFAULT_VALUE);
+
+	return 0;
+}
+
+static void spi_geni_remove_qos(void *data)
+{
+	struct spi_geni_master *mas = data;
+
+	cpu_latency_qos_remove_request(&mas->pm_qos);
 }
 
 static void spi_geni_release_dma_chan(void *data)
@@ -1117,6 +1148,7 @@ static int spi_geni_probe(struct platform_device *pdev)
 	spi->max_speed_hz = 50000000;
 	spi->max_dma_len = 0xffff0; /* 24 bits for tx/rx dma length */
 	spi->prepare_message = spi_geni_prepare_message;
+	spi->unprepare_message = spi_geni_unprepare_message;
 	spi->transfer_one = spi_geni_transfer_one;
 	spi->can_dma = geni_can_dma;
 	spi->dma_map_dev = dev->parent;
@@ -1133,6 +1165,11 @@ static int spi_geni_probe(struct platform_device *pdev)
 
 	if (spi->target)
 		spi->target_abort = spi_geni_target_abort;
+
+	cpu_latency_qos_add_request(&mas->pm_qos, PM_QOS_DEFAULT_VALUE);
+	ret = devm_add_action_or_reset(dev, spi_geni_remove_qos, mas);
+	if (ret)
+		return ret;
 
 	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_set_autosuspend_delay(&pdev->dev, 250);
