@@ -940,7 +940,7 @@ static int pps_cp_slave_step(struct erhai_pps *p, int cibus, int diff)
 	return latched ? sibus : 0;
 }
 
-static int pps_cp_step(struct erhai_pps *p)
+static int pps_cp_step(struct erhai_pps *p, bool stall_due, bool *input_proven)
 {
 	const struct erhai_pps_sc_api *a = pps_sc_cp_get();
 	unsigned int target = p->target_curr_ma;
@@ -961,6 +961,9 @@ static int pps_cp_step(struct erhai_pps *p)
 	}
 	diff = cvbus - cvbat * 2;
 
+	if (stall_due && !a->cp_engaged())
+		return 0;
+
 	if (a->cp_engaged()) {
 		rc = a->cp_feed(&cvbus, &cvbat);
 		if (rc) {
@@ -974,6 +977,15 @@ static int pps_cp_step(struct erhai_pps *p)
 			return pps_cp_release(p, "drop", true);
 		}
 		p->cp_fed_at = jiffies;
+		/*
+		 * If the existing stall budget is exhausted, require substantial
+		 * current on the validated master ADC before any new servo action.
+		 * This avoids deferring a genuine stall to make more PDO requests.
+		 */
+		if (stall_due && (!p->buck_off || cibus < 1000 ||
+		    (unsigned int)cibus < target / 2 ||
+		    (unsigned int)cibus < pps_cp_min_ibus_ma))
+			return 0;
 		/* steady pumping earns the attempts back: the budget is there to
 		 * stop thrashing, not to count isolated drops over an hour (lab:
 		 * 5 drops in 6 min, two bypass-off restarts and three adapter
@@ -1009,6 +1021,17 @@ static int pps_cp_step(struct erhai_pps *p)
 		nv = clamp_t(unsigned int, nv, cvbat * 2 + 100, pps_cp_max_volt_mv);
 		if (nv != p->set_volt_mv && pps_pdo_set(p, nv, target))
 			return -EIO;
+
+		/*
+		 * Regard only this poll's successful watchdog feed and valid,
+		 * substantial converter input as evidence of power delivery.
+		 * Battery current is net of the system load, unlike pump IBUS.
+		 * Do not carry evidence across a drop, failed request or poll.
+		 */
+		*input_proven = p->buck_off && a->cp_engaged() &&
+			cibus >= 1000 && (unsigned int)cibus >= target / 2 &&
+			(unsigned int)cibus >= pps_cp_min_ibus_ma &&
+			time_before(jiffies, p->cp_fed_at + msecs_to_jiffies(1000));
 		return 0;
 	}
 
@@ -1172,6 +1195,21 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 }
 
 /* ---- the poll ---- */
+/*
+ * Keep the existing pack-stall budget unless the running CP proves
+ * substantial input in this very poll. Negative net battery current under
+ * system load is not evidence that the input path itself is stalled.
+ */
+static bool pps_pack_stalled(struct erhai_pps *p, bool lifting, bool input_proven)
+{
+	if (pps_stall_polls && p->vbus_mv > 7000 &&
+	    p->ibat_ma < 100 && !lifting && !input_proven)
+		return ++p->stall_count >= pps_stall_polls;
+
+	p->stall_count = 0;
+	return false;
+}
+
 static void pps_poll(struct erhai_pps *p)
 {
 	int online, rc;
@@ -1364,6 +1402,9 @@ fail:
 	case PPS_CHARGING:
 	case PPS_TAPER: {
 		bool charging = (p->state == PPS_CHARGING);
+		bool lifting = !!p->cp_lift_since;
+		bool input_proven = false;
+		bool stall_due;
 
 		if (online <= 0) {
 			pps_exit(p, PPS_EXIT_REASON_DETACH);
@@ -1395,18 +1436,11 @@ fail:
 			pps_exit(p, PPS_EXIT_REASON_COLLAPSE);
 			return;
 		}
-		/* pack-stall watchdog: nothing flowing at high VBUS */
-		if (pps_stall_polls && p->vbus_mv > 7000 &&
-		    p->ibat_ma < 100 && !p->cp_lift_since) {
-			if (++p->stall_count >= pps_stall_polls) {
+		if (p->vbat_mv >= (int)pps_vbat_max_mv) {
+			if (pps_pack_stalled(p, lifting, false)) {
 				pps_exit(p, PPS_EXIT_REASON_STALL);
 				return;
 			}
-		} else {
-			p->stall_count = 0;
-		}
-
-		if (p->vbat_mv >= (int)pps_vbat_max_mv) {
 			if (pps_cp_release(p, "taper", false)) {
 				pps_exit(p, PPS_EXIT_REASON_SET_FAIL);
 				return;
@@ -1423,6 +1457,17 @@ fail:
 			} else {
 				pps_exit(p, PPS_EXIT_REASON_VBAT_MAX);
 			}
+			return;
+		}
+
+		stall_due = pps_stall_polls && p->vbus_mv > 7000 &&
+			p->ibat_ma < 100 && !lifting &&
+			p->stall_count >= pps_stall_polls - 1;
+		if (stall_due &&
+		    (!charging || !pps_cp_enable || !p->buck_off ||
+		     !pps_cp_is_engaged() || p->set_curr_ma < p->target_curr_ma ||
+		     erhai_otg_charge_inhibited())) {
+			pps_exit(p, PPS_EXIT_REASON_STALL);
 			return;
 		}
 
@@ -1459,12 +1504,16 @@ fail:
 			if (p->inhibit_held)
 				pr_info("erhai_pps: charge inhibit released - pump allowed\n");
 			p->inhibit_held = false;
-			rc = pps_cp_step(p);
+			rc = pps_cp_step(p, stall_due, &input_proven);
 		} else {
 			rc = pps_cp_release(p, charging ? "disabled" : "taper", false);
 		}
 		if (rc) {
 			pps_exit(p, PPS_EXIT_REASON_SET_FAIL);
+			return;
+		}
+		if (pps_pack_stalled(p, lifting, input_proven)) {
+			pps_exit(p, PPS_EXIT_REASON_STALL);
 			return;
 		}
 		p->charg_ticks++;
