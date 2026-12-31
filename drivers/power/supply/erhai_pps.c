@@ -839,9 +839,24 @@ static void pps_diag_pdo_once(struct erhai_pps *p)
 	pr_info("erhai_pps: post-stop PDO diagnostic (not a request): fixed9 %d mA\n", ret);
 }
 
+static int pps_verify_both_pumps_off(void)
+{
+	int (*both_off)(void);
+	int rc;
+
+	both_off = symbol_get(sc8547a_pps_both_off);
+	if (!both_off)
+		return -ENODEV;
+	rc = both_off();
+	symbol_put(sc8547a_pps_both_off);
+	return rc;
+}
+
 static void pps_finish_exit(struct erhai_pps *p)
 {
-	if (pps_cp_drop()) {
+	/* Software ownership alone is not a physical CHG_EN readback.
+	 * Do not drop the input voltage while either pump may be latched. */
+	if (pps_cp_drop() || pps_verify_both_pumps_off()) {
 		pr_warn_ratelimited("erhai_pps: CP stop unconfirmed; delaying buck handoff\n");
 		return;
 	}
