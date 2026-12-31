@@ -122,8 +122,9 @@
 #define BC_BATT_CHG_FULL		17
 #define BC_USB_ONLINE			0
 
-/* battery notification values (BC_NOTIFY_IND payload). */
+/* Power-supply notification values (BC_NOTIFY_IND payload). */
 #define BC_NOTIF_BAT_PROPERTY		0x30
+#define BC_NOTIF_USB_PROPERTY		0x32
 #define BC_NOTIF_BAT_STATUS		0x80
 #define BC_NOTIF_BAT_CHARGING_STATE	0x83
 
@@ -1914,6 +1915,14 @@ static void erhai_otg_callback(const void *data, size_t len, void *priv)
 		} else if (ev == BC_OTG_DISABLE) {
 			mod_delayed_work(system_wq, &otg->vbus_off_work,
 					 msecs_to_jiffies(OTG_DISABLE_DEBOUNCE_MS));
+		} else if (otg->psy_registered && otg->usb_psy &&
+			   (ev & 0xff) == BC_NOTIF_USB_PROPERTY) {
+			/* Refresh ONLINE for UPower on ADSP USB property
+			 * notifications, matching qcom_battmgr. This schedules
+			 * a power-supply uevent; it does not change charging
+			 * policy or the USB data/power role.
+			 */
+			power_supply_changed(otg->usb_psy);
 		} else if (otg->psy_registered &&
 			   (ev == BC_NOTIF_BAT_PROPERTY ||
 			    ev == BC_NOTIF_BAT_STATUS ||
