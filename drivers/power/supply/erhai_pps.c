@@ -1571,7 +1571,10 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 						   p->pd9v_icl_ma * 1000, false);
 			icl = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
 			if (icl <= 0 || icl > p->pd9v_icl_ma * 1000 ||
-			    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p)) {
+			    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
+			    !pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen ||
+			    pps_pd_sink_snapshot(&rdo, &stamp) || pps_read_vbus(p) ||
+			    !pps_pd9v_confirm(p, rdo, stamp)) {
 				pps_pd9v_restore(p, "final input limit unconfirmed");
 				return;
 			}

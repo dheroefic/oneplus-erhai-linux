@@ -106,6 +106,8 @@ bool ucsi_con_mutex_lock(struct ucsi_connector *con);
 void ucsi_con_mutex_unlock(struct ucsi_connector *con);
 
 void ucsi_connector_change(struct ucsi *ucsi, u8 num);
+int erhai_ucsi_pd_sink_snapshot(u32 *rdo, unsigned long *stamp);
+bool erhai_ucsi_usb_host_role_live(void);
 
 /* -------------------------------------------------------------------------- */
 

@@ -2111,6 +2111,7 @@ static void ucsi_unregister_port(struct ucsi_connector *con)
 	con->pd = NULL;
 	typec_unregister_port(con->port);
 	con->port = NULL;
+	erhai_pd_publish(con, -ENODEV);
 }
 
 static u64 ucsi_get_supported_notifications(struct ucsi *ucsi)
