@@ -78,7 +78,7 @@ struct erhai_pps_sc_api {
 	bool	(*cp_engaged)(void);
 	int	(*cp_engage)(int *need_mv);
 	int	(*cp_feed)(int *vbus_mv, int *vbat_mv);
-	void	(*cp_disengage)(void);
+	int	(*cp_disengage)(void);
 };
 
 static const struct erhai_pps_sc_api *pps_sc_cp_get(void)
@@ -127,12 +127,13 @@ static bool pps_cp_is_engaged(void)
 	return a && a->cp_engaged();
 }
 
-static void pps_cp_drop(void)
+static int pps_cp_drop(void)
 {
 	const struct erhai_pps_sc_api *a = pps_sc_cp_get();
 
 	if (a && a->cp_engaged())
-		a->cp_disengage();
+		return a->cp_disengage();
+	return 0;
 }
 
 /* ---- ADSP v2 property ids (oplus_hal_adsp.h), our subset ---- */
@@ -248,6 +249,12 @@ MODULE_PARM_DESC(pps_fcc_ma,
 static unsigned int pps_soc_stop = 80;
 module_param(pps_soc_stop, uint, 0644);
 MODULE_PARM_DESC(pps_soc_stop, "exit PPS at this pSoC (%)");
+
+/* Opt-in only for a supervised diagnostic build. Never a charging policy. */
+static bool pps_diag_pdo_after_stop;
+module_param(pps_diag_pdo_after_stop, bool, 0600);
+MODULE_PARM_DESC(pps_diag_pdo_after_stop,
+		 "one diagnostic PDO read after verified SOC-stop cleanup (default off)");
 
 static unsigned int pps_soc_restart = 75;
 module_param(pps_soc_restart, uint, 0644);
@@ -482,6 +489,7 @@ struct erhai_pps {
 	unsigned long		plug_since;	/* jiffies the plug was first seen */
 	/* fixed 9 V PD: 0 not tried, 1 at 9 V, -1 done for this plug (5 V) */
 	int			pd9v;
+	bool			pdo_diag_done;
 	unsigned int		pd9v_icl_ma;
 
 	/* what we last commanded / observed */
@@ -521,6 +529,7 @@ static struct erhai_pps *g_pps;
 static DEFINE_MUTEX(pps_lock);
 
 static void pps_enter(struct erhai_pps *p, enum pps_state st, const char *why);
+static int pps_pd9v_pdo_ma(void);
 
 /* optional serial-VOOC gate (sc8547a module) */
 static bool pps_sc_delivering(void)
@@ -573,7 +582,7 @@ static int pps_sc_regs(u8 *r06, u8 *r07)
 /* optional second pump (sc8547a module); NULL on a single-CP build */
 struct erhai_pps_slave_api {
 	int	(*engage)(void);
-	void	(*disengage)(void);
+	int	(*disengage)(void);
 	bool	(*state)(int *ibus_ma);
 };
 
@@ -723,52 +732,64 @@ static bool pps_deployable(struct erhai_pps *p, bool *vooc_engaged)
 
 
 /* ---- the 5 V revert ---- */
-static void pps_revert(struct erhai_pps *p)
+static int pps_revert(struct erhai_pps *p)
 {
-	int rc;
+	int rc, online, vbus;
 
-	/* Order matters: current+voltage back to 5 V first, then limits. */
-	rc = pps_usb_set(PPS_PROP_USB_SET_PPS_CURR, 2000);
-	if (rc)
-		pps_prop_err(p, "revert PPS_CURR", rc);
-	rc = pps_usb_set(PPS_PROP_USB_SET_PPS_VOLT, 5000);
-	if (rc)
-		pps_prop_err(p, "revert PPS_VOLT", rc);
-	if (pps_cp_init) {
-		rc = pps_usb_set(PPS_PROP_USB_PPS_MOS_CTRL, 0);
-		if (rc)
-			pps_prop_err(p, "revert MOS_CTRL", rc);
+	/* Draft: no restore/renegotiation when firmware state is unknown. */
+	online = pps_usb_get(0);
+	if (online < 0)
+		return online;
+	if (!online) {
+		vbus = pps_usb_get(1);
+		if (vbus < 0)
+			return vbus;
+		if (vbus > 1000000)
+			return -EAGAIN;
+		/* Confirmed physical absence: no charging request on detach. */
+		goto clear;
 	}
-	/* Release the profile gate; keep charging enabled for normal 5 V. */
-	rc = pps_batt_set(PPS_PROP_BATT_AP_FASTCHG_ALLOW, 0);
-	if (rc)
-		pps_prop_err(p, "revert FASTCHG_ALLOW", rc);
-	rc = pps_batt_set(PPS_PROP_BATT_CHG_CTRL_LIM, 0);
-	if (rc)
-		pps_prop_err(p, "revert CHG_CTRL_LIM", rc);
-	/* re-enable charging only when no policy holds the pack (bypass
-	 * switch, max_soc): this write must not undo the user's inhibit */
-	rc = pps_batt_set(PPS_PROP_BATT_CHG_EN, erhai_otg_charge_inhibited() ? 0 : 1);
-	if (rc)
-		pps_prop_err(p, "revert CHG_EN", rc);
-	/* unsuspend, not a number: the ADSP takes 0 as "suspend input" and only
-	 * the vendor's 0xFFFFFFFF releases it; a plain limit written after a
-	 * suspend leaves the input suspended (lab, c4 build 7 bypass test) */
-	rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT, PPS_ICL_UNSUSPEND);
-	if (rc)
-		pps_prop_err(p, "revert ICL", rc);
-	rc = pps_usb_set(PPS_PROP_USB_PPS_VOOCPHY_ENABLE, 0);
-	if (rc)
-		pps_prop_err(p, "revert VOOCPHY", rc);
 
+	/* Keep the existing safe-voltage exit; never request a higher PDO here.
+	 * Every step must be acknowledged before we move to the next.
+	 */
+#define PPS_RESTORE(call) do { rc = (call); if (rc) return rc; } while (0)
+	PPS_RESTORE(pps_usb_set(PPS_PROP_USB_SET_PPS_CURR, 2000));
+	PPS_RESTORE(pps_usb_set(PPS_PROP_USB_SET_PPS_VOLT, 5000));
+	if (pps_cp_init)
+		PPS_RESTORE(pps_usb_set(PPS_PROP_USB_PPS_MOS_CTRL, 0));
+	PPS_RESTORE(pps_batt_set(PPS_PROP_BATT_AP_FASTCHG_ALLOW, 0));
+	PPS_RESTORE(pps_batt_set(PPS_PROP_BATT_CHG_CTRL_LIM, 0));
+	PPS_RESTORE(pps_usb_set(PPS_PROP_USB_PPS_VOOCPHY_ENABLE, 0));
+	/* As in yzddmr6: exit the APDO explicitly, not merely a lower request. */
+	PPS_RESTORE(pps_batt_set(PPS_PROP_BATT_SET_PDO, PPS_PD_FIXED_5V_MV));
+
+	/* ACK is acceptance, not a voltage verification. */
+	vbus = pps_usb_get(1);
+	if (vbus < 0)
+		return vbus;
+	if (vbus < 4500000 || vbus > 5500000)
+		return -EAGAIN;
+	if (pps_usb_get(0) <= 0)
+		return -EAGAIN;
+
+	/* Existing policy gate; full cross-writer serialization is still a
+	 * separate prerequisite. No increase of SOC, temperature or pack limits.
+	 */
+	PPS_RESTORE(pps_batt_set(PPS_PROP_BATT_CHG_EN,
+				erhai_otg_charge_inhibited() ? 0 : 1));
+	PPS_RESTORE(pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT, PPS_ICL_UNSUSPEND));
+#undef PPS_RESTORE
+
+clear:
 	p->set_volt_mv = 0;
 	p->set_curr_ma = 0;
 	p->stall_count = 0;
 	p->buck_off = false;
 	p->cp_lift_since = 0;
 	p->slave_since = 0;
-	/* the next attached poll re-runs the plug-in unsuspend */
 	p->plug_logged = false;
+	return 0;
 }
 
 /* ---- state transitions ---- */
@@ -788,6 +809,52 @@ static void pps_enter(struct erhai_pps *p, enum pps_state st, const char *why)
 		p->ramp_since = jiffies;
 }
 
+/* A single, bounded read ONLY after v3 cleanup succeeded, nominal 5V
+ * observed, both actual CHG_EN bits off, and no serial activity. Log the
+ * evidence; never use this observation as authority to change VBUS/ICL.
+ * Caller holds pps_lock. No other writes, retry, new timer or wakeup. */
+static void pps_diag_pdo_once(struct erhai_pps *p)
+{
+	int (*both_off)(void);
+	int ret;
+
+	if (!READ_ONCE(pps_diag_pdo_after_stop) || p->pdo_diag_done ||
+	    !p->last_reason || strcmp(p->last_reason, PPS_EXIT_REASON_SOC))
+		return;
+	p->pdo_diag_done = true;
+	if (pps_usb_get(0) != 1 || pps_read_vbus(p) ||
+	    p->vbus_mv < 4500 || p->vbus_mv > 5500 ||
+	    pps_sc_delivering() || pps_sc_identifying())
+		return;
+	both_off = symbol_get(sc8547a_pps_both_off);
+	if (!both_off)
+		return;
+	ret = both_off();
+	symbol_put(sc8547a_pps_both_off);
+	if (ret)
+		return;
+	ret = pps_pd9v_pdo_ma();
+	pr_info("erhai_pps: post-stop PDO diagnostic (not a request): fixed9 %d mA\n", ret);
+}
+
+static void pps_finish_exit(struct erhai_pps *p)
+{
+	if (pps_cp_drop()) {
+		pr_warn_ratelimited("erhai_pps: CP stop unconfirmed; delaying buck handoff\n");
+		return;
+	}
+	if (p->adc_held) {
+		pps_sc_adc_hold(false);
+		p->adc_held = false;
+	}
+	if (pps_revert(p)) {
+		pr_warn_ratelimited("erhai_pps: 5 V cleanup pending; retrying\n");
+		return;
+	}
+	pps_diag_pdo_once(p);
+	pps_enter(p, PPS_IDLE, NULL);
+}
+
 static void pps_exit(struct erhai_pps *p, const char *reason)
 {
 	if (p->state == PPS_IDLE || p->state == PPS_EXIT)
@@ -799,14 +866,8 @@ static void pps_exit(struct erhai_pps *p, const char *reason)
 	trace_erhai_pps_cp_event(reason, 0, -1, -1, -1, p->set_volt_mv);
 	/* drop the charge pump BEFORE the 5 V revert: at 5 V the 2:1 window is
 	 * gone and a latched CHG_EN has nothing to drive but also no watchdog. */
-	if (pps_cp_is_engaged())
-		pps_cp_drop();
-	if (p->adc_held) {
-		pps_sc_adc_hold(false);
-		p->adc_held = false;
-	}
-	pps_revert(p);
-	pps_enter(p, PPS_IDLE, NULL);
+	pps_enter(p, PPS_EXIT, reason);
+	pps_finish_exit(p);
 }
 
 /* ---- pump controller (c3): the vendor recipe, docs/vendor-pps.md ---- */
@@ -857,8 +918,8 @@ static int pps_buck_set(struct erhai_pps *p, bool off)
  */
 static int pps_cp_release(struct erhai_pps *p, const char *why, bool count)
 {
-	if (pps_cp_is_engaged())
-		pps_cp_drop();		/* opens the second pump too */
+	if (pps_cp_drop())
+		return -EIO; /* do not resume buck until both pumps stopped */
 	p->cp_lift_since = 0;
 	p->slave_since = 0;
 	if (count) {
@@ -897,7 +958,8 @@ static int pps_cp_slave_step(struct erhai_pps *p, int cibus, int diff)
 		return 0;
 	if (!pps_cp_slave_enable) {
 		if (p->slave_since) {
-			sl->disengage();
+			if (sl->disengage())
+				return -EIO;
 			p->slave_since = 0;
 		}
 		return 0;
@@ -924,7 +986,8 @@ static int pps_cp_slave_step(struct erhai_pps *p, int cibus, int diff)
 	}
 	if (!latched || cibus + sibus < (int)pps_cp_slave_drop_ma) {
 		if (++p->slave_low_cnt >= pps_cp_slave_drop_ticks) {
-			sl->disengage();
+			if (sl->disengage())
+				return -EIO;
 			pr_info("erhai_pps: CP slave dropped (%s, master %d mA slave %d mA)\n",
 				latched ? "low total" : "never latched", cibus, sibus);
 			trace_erhai_pps_cp_event("slave-drop", latched, -1, -1,
@@ -998,7 +1061,10 @@ static int pps_cp_step(struct erhai_pps *p, bool stall_due, bool *input_proven)
 			p->cp_rearms = 0;
 		}
 		/* from here on cibus is both pumps together */
-		cibus += pps_cp_slave_step(p, cibus, diff);
+		rc = pps_cp_slave_step(p, cibus, diff);
+		if (rc < 0)
+			return rc;
+		cibus += rc;
 		/* switching but carrying nothing: with the buck suspended the
 		 * pack would sit idle (vendor: 4 results under 300 mA) */
 		if (cibus < (int)pps_cp_min_ibus_ma &&
@@ -1173,13 +1239,15 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 		return;
 
 	ma = pps_pd9v_pdo_ma();
-	if (ma == 0) {
-		pr_info("erhai_pps: PD source offers no 9 V fixed PDO; staying at 5 V\n");
+	/* Unknown source capability is not permission to request 9 V.
+	 * Keep the existing per-attachment fallback latch. */
+	if (ma <= 0) {
+		pr_info("erhai_pps: no verified 9 V fixed PDO (%d); staying at 5 V\n",
+			ma);
 		p->pd9v = -1;
 		return;
 	}
-	p->pd9v_icl_ma = ma > 0 ? min_t(unsigned int, ma, pps_pd9v_icl_ma) :
-				  pps_pd9v_icl_ma;
+	p->pd9v_icl_ma = min_t(unsigned int, ma, pps_pd9v_icl_ma);
 
 	rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT, p->pd9v_icl_ma * 1000);
 	if (!rc)
@@ -1214,6 +1282,10 @@ static void pps_poll(struct erhai_pps *p)
 {
 	int online, rc;
 
+	if (p->state == PPS_EXIT) {
+		pps_finish_exit(p);
+		return;
+	}
 	if (!pps_enable)
 		return;
 
@@ -1228,6 +1300,8 @@ static void pps_poll(struct erhai_pps *p)
 		if (online <= 0) {
 			p->plug_logged = false;
 			p->pd9v = 0;
+			if (!online && p->vbus_mv < 1000)
+				p->pdo_diag_done = false;
 			return;
 		}
 		if (!p->plug_logged) {
@@ -1543,7 +1617,7 @@ static void pps_cp_backstop(struct erhai_pps *p)
 {
 	bool stuck;
 
-	if (!p->buck_off)
+	if (p->state == PPS_EXIT || !p->buck_off)
 		return;
 	if (pps_cp_is_engaged())
 		stuck = time_after(jiffies, p->cp_fed_at + msecs_to_jiffies(1000));
@@ -1712,8 +1786,12 @@ static void __exit erhai_pps_exit(void)
 	mutex_lock(&pps_lock);
 	cancel_delayed_work_sync(&p->work);
 	if (p->state != PPS_IDLE) {
-		pps_cp_drop();
-		pps_revert(p);
+		if (!pps_cp_drop()) {
+			if (pps_revert(p))
+				pr_err("erhai_pps: unload with 5 V cleanup unconfirmed\n");
+		}
+		else
+			pr_err("erhai_pps: unload with CP stop unconfirmed; no buck handoff\n");
 	}
 	if (p->adc_held)
 		pps_sc_adc_hold(false);

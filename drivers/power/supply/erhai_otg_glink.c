@@ -81,6 +81,8 @@
 /* vendor PPS_OPCODE_READ_BUFFER: dump of the source caps charger_pd holds */
 #define BC_PPS_READ_BUFFER		0x10004
 #define BC_READ_BUFFER_WORDS		128	/* MAX_OEM_PROPERTY_DATA_SIZE */
+#define ERHAI_SRC_PDO_MAX		7	/* SPR source-capability objects */
+#define ERHAI_PDO_WAIT_MS		300	/* bounded optional query */
 
 /* The vendor charger waits this long for each glink ack (battery_chg_write). */
 #define BC_WAIT_TIME_MS			2500
@@ -250,6 +252,20 @@ MODULE_PARM_DESC(erhai_detach_disarm_enable,
  * property is why max_soc stopped working "quite a while ago".  The legacy
  * prop stays selectable via chglim_charge_enable=0 for older firmware.
  */
+/* Independent thermal hold: only an explicit clear releases this vote. */
+static bool thermal_inhibit;
+static DEFINE_MUTEX(erhai_policy_lock);
+struct erhai_otg;
+static struct erhai_otg *erhai_policy_dev;
+static int erhai_thermal_vote_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops erhai_thermal_vote_ops = {
+	.set = erhai_thermal_vote_set,
+	.get = param_get_bool,
+};
+module_param_cb(thermal_inhibit, &erhai_thermal_vote_ops, &thermal_inhibit, 0644);
+MODULE_PARM_DESC(thermal_inhibit, "Thermal safety hold; prohibit pack charging while true");
+static bool erhai_otg_cmd_inhibit;
+
 static int max_soc = ERHAI_CHGLIM_DEFAULT_MAXSOC;
 module_param(max_soc, int, 0644);
 MODULE_PARM_DESC(max_soc, "Stop charging at this SoC %% (bypass, system on input); 0/100 = charge to full (default 80)");
@@ -369,6 +385,8 @@ struct erhai_otg {
 	/* Max-SoC charge limit (see max_soc module param). */
 	struct delayed_work chglim_work;
 	int chglim_state;		/* -1 unknown, 0 charging allowed, 1 inhibited */
+	bool policy_held;
+	int chglim_last_max;
 
 	/*
 	 * ADSP battery psy (gauge-absent QBG SKUs): property GET replies are
@@ -389,9 +407,13 @@ struct erhai_otg {
 	bool meta_timeout;
 	u32 resp_property;
 	u32 resp_value;
-	/* last BC_PPS_READ_BUFFER reply (same ack/lock as the property ops) */
-	u32 rdbuf[BC_READ_BUFFER_WORDS];
-	u32 rdbuf_words;
+	/* The optional PDO reply must never complete a property SET/GET. */
+	struct completion pdo_ack;
+	spinlock_t pdo_reply_lock;
+	bool pdo_pending;
+	bool pdo_poisoned; /* no sequence ID: never retry an uncertain reply */
+	int pdo_result;
+	u32 rdbuf[ERHAI_SRC_PDO_MAX];
 
 	struct dentry *debugfs;
 };
@@ -401,6 +423,38 @@ struct erhai_otg {
  * BC_USB_PROPERTY_SET (USB) or BC_BATTERY_PROPERTY_SET (battery). The 24-byte
  * request layout and the response are identical for both.
  */
+static bool erhai_policy_effective(struct erhai_otg *otg)
+{
+	int max = READ_ONCE(max_soc);
+
+	/* No policy owner / unavailable firmware must not authorize direct CP
+	 * charging or an explicit ADSP enable request. */
+	return !otg || !READ_ONCE(otg->service_up) ||
+	       READ_ONCE(thermal_inhibit) || READ_ONCE(erhai_otg_cmd_inhibit) ||
+	       READ_ONCE(otg->chglim_state) == 1 ||
+	       (max > 0 && max < 100 &&
+		(READ_ONCE(otg->chglim_state) < 0 ||
+		 READ_ONCE(otg->chglim_last_max) != max));
+}
+
+static int erhai_thermal_vote_set(const char *val, const struct kernel_param *kp)
+{
+	bool inhibit;
+	int ret = kstrtobool(val, &inhibit);
+
+	if (ret)
+		return ret;
+	/* Publish a new hold before waiting for any in-flight request. */
+	if (inhibit)
+		WRITE_ONCE(thermal_inhibit, true);
+	mutex_lock(&erhai_policy_lock);
+	WRITE_ONCE(thermal_inhibit, inhibit);
+	if (erhai_policy_dev)
+		mod_delayed_work(system_wq, &erhai_policy_dev->chglim_work, 0);
+	mutex_unlock(&erhai_policy_lock);
+	return 0;
+}
+
 static int erhai_otg_set_op(struct erhai_otg *otg, u32 opcode, u32 property,
 			    u32 value)
 {
@@ -416,6 +470,11 @@ static int erhai_otg_set_op(struct erhai_otg *otg, u32 opcode, u32 property,
 	int ret;
 
 	mutex_lock(&otg->lock);
+
+	/* Never let another policy's enable override an active inhibit. */
+	if (opcode == BC_BATTERY_PROPERTY_SET && property == BATT_CHG_EN &&
+	    value && erhai_policy_effective(otg))
+		msg.value = cpu_to_le32(0);
 
 	if (!otg->service_up) {
 		mutex_unlock(&otg->lock);
@@ -662,9 +721,14 @@ static int erhai_otg_chglimit_soc(struct erhai_otg *otg)
 {
 	int soc = erhai_otg_gauge_soc();
 
+	if (soc >= 0 && soc <= 100)
+		return soc;
+	soc = erhai_otg_adsp_soc(otg);
 	if (soc < 0)
-		soc = erhai_otg_soc_pct(erhai_otg_adsp_soc(otg));
-	return soc;
+		return soc;
+	if (soc > 10000)
+		return -ERANGE;
+	return erhai_otg_soc_pct(soc);
 }
 
 /* Select the charge-inhibit property: modern BATT_CHG_EN vs legacy suspend. */
@@ -684,29 +748,22 @@ MODULE_PARM_DESC(chglim_charge_enable,
  */
 static int erhai_otg_chglim_set(struct erhai_otg *otg, int inhibit)
 {
-	u32 prop, opcode, value;
-	int ret;
+	/* Current Erhai firmware ignores the legacy USB suspend property. */
+	if (!chglim_charge_enable)
+		dev_warn_once(otg->dev, "legacy charge suspend unsupported; using BATT_CHG_EN\n");
+	return erhai_otg_set_op(otg, BC_BATTERY_PROPERTY_SET, BATT_CHG_EN,
+				 inhibit ? 0 : 1);
+}
 
-	if (chglim_charge_enable) {
-		prop = BATT_CHG_EN;
-		opcode = BC_BATTERY_PROPERTY_SET;
-		value = inhibit ? 0 : 1;	/* BATT_CHG_EN: 0 = stop */
-	} else {
-		prop = USB_CHARGE_OUTPUT_SUSPEND;
-		opcode = BC_USB_PROPERTY_SET;
-		value = inhibit ? 1 : 0;	/* legacy 19: 1 = suspend */
-	}
+/* An ACK is only acceptance, not proof that the physical path is off. */
+static int erhai_policy_apply(struct erhai_otg *otg)
+{
+	bool inhibit = erhai_policy_effective(otg);
+	int ret = erhai_otg_chglim_set(otg, inhibit);
 
-	ret = erhai_otg_set_op(otg, opcode, prop, value);
-	if (ret < 0)
-		dev_warn(otg->dev, "chglim: %s %s failed %d\n",
-			 chglim_charge_enable ? "charge-enable" : "suspend",
-			 inhibit ? "inhibit" : "release", ret);
-	else if (otg->chglim_state != inhibit)
-		dev_info(otg->dev, "chglim: charging %s by %s (soc %d%%, max %d%%)\n",
-			 inhibit ? "suspended" : "resumed",
-			 chglim_charge_enable ? "BATT_CHG_EN" : "suspend-prop",
-			 erhai_otg_soc_pct(erhai_otg_adsp_soc(otg)), max_soc);
+	/* Retain an outstanding hold/retry on failure or a concurrent
+	 * higher-priority thermal vote. Reassert holds on every poll. */
+	otg->policy_held = ret || inhibit || erhai_policy_effective(otg);
 	return ret;
 }
 
@@ -716,44 +773,55 @@ static int erhai_otg_chglim_set(struct erhai_otg *otg, int inhibit)
  * the recharge point. Re-asserts the suspend every poll while above the cap: the
  * ADSP may clear it on its own charge events.
  */
+static int erhai_policy_limit_next(int old, int max, int soc)
+{
+	if (max < 1 || max >= 100)
+		return 0;
+	if (soc < 0 || soc > 100)
+		return old;
+	if (soc >= max)
+		return 1;
+	if (soc <= max - ERHAI_CHGLIM_HYST || old < 0)
+		return 0;
+	return old;
+}
+
 static void erhai_otg_chglim_work(struct work_struct *work)
 {
 	struct erhai_otg *otg = container_of(to_delayed_work(work),
 					     struct erhai_otg, chglim_work);
-	int max = max_soc;
-	int soc, ret;
+	int max, old, next, soc = -ENODATA, ret;
 
-	if (max < 1 || max >= 100) {
-		/* limit disabled -> release any standing inhibit */
-		if (otg->chglim_state == 1) {
-			if (otg->service_up)
-				erhai_otg_chglim_set(otg, 0);
-			otg->chglim_state = 0;
-		}
-		goto out;
-	}
-
+	mutex_lock(&erhai_policy_lock);
 	if (!otg->service_up)
-		goto out;		/* ADSP not up yet; retry next poll */
-
-	soc = erhai_otg_chglimit_soc(otg);
-	if (soc < 0)
-		goto out;		/* gauge/ADSP not ready; retry */
-
-	if (soc >= max) {
-		ret = erhai_otg_chglim_set(otg, 1);
-		if (ret == 0)
-			otg->chglim_state = 1;
-	} else if (soc <= max - ERHAI_CHGLIM_HYST) {
-		if (otg->chglim_state != 0) {
-			ret = erhai_otg_chglim_set(otg, 0);
-			if (ret == 0)
-				otg->chglim_state = 0;
-		}
+		goto out;
+	max = READ_ONCE(max_soc);
+	old = READ_ONCE(otg->chglim_state);
+	if (max > 0 && max < 100)
+		soc = erhai_otg_chglimit_soc(otg);
+	/* Do not publish a sample evaluated against an old cap. */
+	if (max != READ_ONCE(max_soc))
+		goto out;
+	next = erhai_policy_limit_next(old, max, soc);
+	if (!(max > 0 && max < 100) || (soc >= 0 && soc <= 100)) {
+		WRITE_ONCE(otg->chglim_state, next);
+		WRITE_ONCE(otg->chglim_last_max, max);
 	}
-	/* in the [max-hyst, max) band: hold the current state */
-
+	/* Invalid gauge never releases a known hold or creates an enable.
+	 * If there was no hold, leave native charging to the ADSP; direct
+	 * pump and forced enable remain gated when a new cap is unknown. */
+	if (READ_ONCE(thermal_inhibit) || READ_ONCE(erhai_otg_cmd_inhibit) ||
+	    next == 1 || otg->policy_held ||
+	    (next == 0 && old != 0 && (soc >= 0 || max == 0 || max == 100))) {
+		if ((max > 0 && max < 100) && (soc < 0 || soc > 100) &&
+		    !erhai_policy_effective(otg))
+			goto out;
+		ret = erhai_policy_apply(otg);
+		if (ret)
+			dev_warn_ratelimited(otg->dev, "charging policy request failed: %d\n", ret);
+	}
 out:
+	mutex_unlock(&erhai_policy_lock);
 	schedule_delayed_work(&otg->chglim_work,
 			      msecs_to_jiffies(ERHAI_CHGLIM_POLL_MS));
 }
@@ -1027,8 +1095,6 @@ EXPORT_SYMBOL_GPL(erhai_otg_adsp_prop_get);
  * knob (the desktop's bypass-charging switch writes "24 0 0x31"); true =
  * inhibit.  erhai_pps's own BATT_CHG_EN writes do not go through the knob.
  */
-static bool erhai_otg_cmd_inhibit;
-
 /*
  * Is charging inhibited by policy: the max_soc limit holding, or a userspace
  * BATT_CHG_EN=0?  The ADSP inhibit only stops the ADSP's own charger, so a
@@ -1039,8 +1105,7 @@ bool erhai_otg_charge_inhibited(void)
 {
 	struct erhai_otg *otg = erhai_otg_glink_dev;
 
-	return READ_ONCE(erhai_otg_cmd_inhibit) ||
-	       (otg && READ_ONCE(otg->chglim_state) == 1);
+	return erhai_policy_effective(otg);
 }
 EXPORT_SYMBOL_GPL(erhai_otg_charge_inhibited);
 
@@ -1055,6 +1120,45 @@ int erhai_otg_adsp_prop_set(u32 opcode, u32 property, u32 value)
 }
 EXPORT_SYMBOL_GPL(erhai_otg_adsp_prop_set);
 
+/* Decode only the defined SPR PDO slots, never scan arbitrary trailing words.
+ * The mandatory first PDO is fixed vSafe5V with a nonzero current.
+ * Zero is padding, not a PDO; a hole followed by data is malformed. */
+static int erhai_pdo_decode(const struct erhai_otg_rdbuf_resp_msg *r,
+			    size_t len, u32 *out)
+{
+	u32 bytes, pdo;
+	int slots, i, n = 0;
+	bool padding = false;
+
+	if (len < sizeof(*r) ||
+	    le32_to_cpu(r->hdr.owner) != PMIC_GLINK_OWNER_BATTMGR ||
+	    le32_to_cpu(r->hdr.type) != PMIC_GLINK_REQ_RESP)
+		return -EPROTO;
+	bytes = le32_to_cpu(r->data_size);
+	if (bytes < 3 * sizeof(u32) || bytes % sizeof(u32) ||
+	    bytes > BC_READ_BUFFER_WORDS * sizeof(u32))
+		return -EPROTO;
+
+	slots = min_t(int, bytes / sizeof(u32) - 2, ERHAI_SRC_PDO_MAX);
+	for (i = 0; i < slots; i++) {
+		pdo = le32_to_cpu(r->data_buffer[i + 2]);
+		if (!pdo) {
+			padding = true;
+			continue;
+		}
+		if (padding)
+			return -EPROTO;
+		if (i == 0 && ((pdo >> 30) || ((pdo >> 10) & 0x3ff) != 100 ||
+			       !(pdo & 0x3ff)))
+			return -EPROTO;
+		if ((pdo >> 30) == 0 &&
+		    (!((pdo >> 10) & 0x3ff) || !(pdo & 0x3ff)))
+			return -EPROTO;
+		out[n++] = pdo;
+	}
+	return n ? n : -ENODATA;
+}
+
 int erhai_otg_adsp_src_pdos(u32 *pdo, int max)
 {
 	struct erhai_otg *otg = erhai_otg_glink_dev;
@@ -1064,43 +1168,56 @@ int erhai_otg_adsp_src_pdos(u32 *pdo, int max)
 		.hdr.opcode = cpu_to_le32(BC_PPS_READ_BUFFER),
 		.data_size = cpu_to_le32(BC_READ_BUFFER_WORDS * sizeof(u32)),
 	};
-	unsigned long left;
-	int i, n = 0, ret;
+	unsigned long flags, left;
+	int ret, i;
 
 	if (!otg)
 		return -ENODEV;
-
-	mutex_lock(&otg->lock);
-
-	if (!otg->service_up) {
-		mutex_unlock(&otg->lock);
-		return -ENODEV;
+	if (!pdo || max <= 0)
+		return -EINVAL;
+	/* Optional: do not queue behind a time-critical property transaction. */
+	if (!mutex_trylock(&otg->lock))
+		return -EAGAIN;
+	spin_lock_irqsave(&otg->pdo_reply_lock, flags);
+	if (!READ_ONCE(otg->service_up) || otg->pdo_poisoned) {
+		ret = -ENODATA;
+		spin_unlock_irqrestore(&otg->pdo_reply_lock, flags);
+		goto out;
 	}
-
-	reinit_completion(&otg->ack);
-	otg->error = 0;
-	otg->rdbuf_words = 0;
+	reinit_completion(&otg->pdo_ack);
+	otg->pdo_pending = true;
+	otg->pdo_result = -EINPROGRESS;
+	spin_unlock_irqrestore(&otg->pdo_reply_lock, flags);
 
 	ret = pmic_glink_send(otg->client, &msg, sizeof(msg));
 	if (ret < 0) {
-		mutex_unlock(&otg->lock);
-		return ret;
+		spin_lock_irqsave(&otg->pdo_reply_lock, flags);
+		otg->pdo_pending = false;
+		otg->pdo_poisoned = true;
+		spin_unlock_irqrestore(&otg->pdo_reply_lock, flags);
+		goto out;
 	}
-
-	left = wait_for_completion_timeout(&otg->ack,
-					   msecs_to_jiffies(BC_WAIT_TIME_MS));
-	if (!left) {
-		mutex_unlock(&otg->lock);
-		dev_warn(otg->dev, "no reply to the PPS read buffer (timed out)\n");
-		return -ETIMEDOUT;
+	left = wait_for_completion_timeout(&otg->pdo_ack,
+					   msecs_to_jiffies(ERHAI_PDO_WAIT_MS));
+	spin_lock_irqsave(&otg->pdo_reply_lock, flags);
+	otg->pdo_pending = false;
+	if (!left || !READ_ONCE(otg->service_up)) {
+		/* No per-request ID: a delayed reply cannot be disambiguated
+		 * from a future query. Fail closed for this driver lifetime. */
+		otg->pdo_poisoned = true;
+		ret = left ? -ENODEV : -ETIMEDOUT;
+	} else {
+		ret = otg->pdo_result;
+		if (ret > 0) {
+			ret = min(ret, max);
+			for (i = 0; i < ret; i++)
+				pdo[i] = otg->rdbuf[i];
+		}
 	}
-
-	for (i = 2; i < otg->rdbuf_words && n < max; i++)
-		if (otg->rdbuf[i])
-			pdo[n++] = otg->rdbuf[i];
-
+	spin_unlock_irqrestore(&otg->pdo_reply_lock, flags);
+out:
 	mutex_unlock(&otg->lock);
-	return n;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(erhai_otg_adsp_src_pdos);
 static bool erhai_session_sync_enable = true;
@@ -1405,18 +1522,21 @@ static void erhai_otg_callback(const void *data, size_t len, void *priv)
 		return;
 	}
 
-	/* Reply to erhai_otg_adsp_src_pdos(): copy the dump, then ack. */
+	/* PDO replies have their own completion. Unsolicited or late replies
+	 * cannot accidentally acknowledge a safety-critical property write. */
 	if (opcode == BC_PPS_READ_BUFFER) {
 		const struct erhai_otg_rdbuf_resp_msg *r = data;
-		u32 words = 0;
+		unsigned long flags;
 
-		if (len >= sizeof(*r))
-			words = min_t(u32, le32_to_cpu(r->data_size) / sizeof(u32),
-				      BC_READ_BUFFER_WORDS);
-		for (u32 i = 0; i < words; i++)
-			otg->rdbuf[i] = le32_to_cpu(r->data_buffer[i]);
-		otg->rdbuf_words = words;
-		complete(&otg->ack);
+		spin_lock_irqsave(&otg->pdo_reply_lock, flags);
+		if (otg->pdo_pending && !otg->pdo_poisoned) {
+			otg->pdo_result = erhai_pdo_decode(r, len, otg->rdbuf);
+			otg->pdo_pending = false;
+			if (otg->pdo_result < 0)
+				otg->pdo_poisoned = true;
+			complete(&otg->pdo_ack);
+		}
+		spin_unlock_irqrestore(&otg->pdo_reply_lock, flags);
 		return;
 	}
 
@@ -1818,10 +1938,21 @@ static void erhai_otg_pdr_notify(void *priv, int state)
 
 	WRITE_ONCE(otg->meta_offline_until, 0);
 	if (state == SERVREG_SERVICE_STATE_UP) {
+		WRITE_ONCE(otg->chglim_last_max, -1);
 		otg->service_up = true;
 		schedule_work(&otg->arm_work);
 	} else {
-		otg->service_up = false;
+		unsigned long flags;
+
+		WRITE_ONCE(otg->service_up, false);
+		spin_lock_irqsave(&otg->pdo_reply_lock, flags);
+		otg->pdo_result = -ENODEV;
+		if (otg->pdo_pending) {
+			otg->pdo_pending = false;
+			otg->pdo_poisoned = true;
+			complete(&otg->pdo_ack);
+		}
+		spin_unlock_irqrestore(&otg->pdo_reply_lock, flags);
 	}
 }
 
@@ -1849,12 +1980,27 @@ static ssize_t erhai_otg_cmd_write(struct file *file, const char __user *ubuf,
 	if (n < 2)
 		return -EINVAL;
 
-	ret = erhai_otg_set_op(otg, opcode, property, value);
+	/* Publish manual vote before SET, so the shared gate sees the new vote.
+	 * On a failed release, preserve the previous inhibit. */
+	if (opcode == BC_BATTERY_PROPERTY_SET && property == BATT_CHG_EN) {
+		bool old;
+
+		if (value > 1)
+			return -EINVAL;
+		mutex_lock(&erhai_policy_lock);
+		old = READ_ONCE(erhai_otg_cmd_inhibit);
+		WRITE_ONCE(erhai_otg_cmd_inhibit, value == 0);
+		ret = erhai_policy_apply(otg);
+		if (ret < 0 && value)
+			WRITE_ONCE(erhai_otg_cmd_inhibit, old);
+		mutex_unlock(&erhai_policy_lock);
+		if (ret < 0)
+			mod_delayed_work(system_wq, &otg->chglim_work, 0);
+	} else {
+		ret = erhai_otg_set_op(otg, opcode, property, value);
+	}
 	if (ret < 0)
 		return ret;
-
-	if (opcode == BC_BATTERY_PROPERTY_SET && property == BATT_CHG_EN)
-		WRITE_ONCE(erhai_otg_cmd_inhibit, value == 0);
 
 	/*
 	 * Keep the kernel's armed flag coherent with manual userspace
@@ -1892,6 +2038,8 @@ static int erhai_otg_probe(struct auxiliary_device *adev,
 	mutex_init(&otg->vbus_lock);
 	mutex_init(&otg->meta_lock);
 	spin_lock_init(&otg->meta_reply_lock);
+	spin_lock_init(&otg->pdo_reply_lock);
+	init_completion(&otg->pdo_ack);
 	erhai_otg_glink_dev = otg;
 	erhai_session_sync = erhai_otg_session_sync;
 	init_completion(&otg->ack);
@@ -1937,6 +2085,9 @@ static int erhai_otg_probe(struct auxiliary_device *adev,
 	 * succeeded (settle delay for ADSP PDR + gauge).  Scheduled earlier, a
 	 * probe failure left it queued while devres freed this structure.
 	 */
+	mutex_lock(&erhai_policy_lock);
+	erhai_policy_dev = otg;
+	mutex_unlock(&erhai_policy_lock);
 	schedule_delayed_work(&otg->chglim_work, msecs_to_jiffies(15000));
 
 	return 0;
@@ -1948,6 +2099,9 @@ static void erhai_otg_remove(struct auxiliary_device *adev)
 	erhai_otg_glink_dev = NULL;
 	struct erhai_otg *otg = auxiliary_get_drvdata(adev);
 
+	mutex_lock(&erhai_policy_lock);
+	erhai_policy_dev = NULL;
+	mutex_unlock(&erhai_policy_lock);
 	cancel_work_sync(&otg->arm_work);
 	cancel_work_sync(&otg->vbus_work);
 	cancel_delayed_work_sync(&otg->vbus_off_work);
