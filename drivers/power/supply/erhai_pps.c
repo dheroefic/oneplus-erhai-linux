@@ -478,6 +478,7 @@ static const char *const pps_state_names[PPS_LAST_STATE] = {
 struct erhai_pps {
 	struct delayed_work	work;
 	struct dentry		*debugfs;
+	bool			stopping;
 
 	enum pps_state		state;
 	const char		*last_reason;
@@ -489,6 +490,15 @@ struct erhai_pps {
 	unsigned long		plug_since;	/* jiffies the plug was first seen */
 	/* fixed 9 V PD: 0 not tried, 1 at 9 V, -1 done for this plug (5 V) */
 	int			pd9v;
+	bool			pd9v_reserved;
+	bool			post_pps_soc_stop;
+	u64			pd9v_epoch;
+	unsigned long		pd9v_deadline;
+	unsigned int		pd9v_transition_ma;
+	unsigned int		pd9v_user_ma;
+	unsigned int		pd9v_restore_attempts;
+	unsigned int		pd9v_safe_samples;
+	bool			pd9v_restore_ack;
 	bool			pdo_diag_done;
 	bool			session_epoch_valid;
 	u64			session_epoch;
@@ -532,6 +542,7 @@ static DEFINE_MUTEX(pps_lock);
 
 static void pps_enter(struct erhai_pps *p, enum pps_state st, const char *why);
 static int pps_pd9v_pdo_ma(void);
+static int pps_charge_epoch(u64 *epoch);
 
 /* optional serial-VOOC gate (sc8547a module) */
 static bool pps_sc_delivering(void)
@@ -869,6 +880,11 @@ static void pps_finish_exit(struct erhai_pps *p)
 		pr_warn_ratelimited("erhai_pps: 5 V cleanup pending; retrying\n");
 		return;
 	}
+	/* pps_revert has confirmed 5V/disconnect. Only a clean SOC
+	 * cutoff (not a thermal, voltage or transport fault) qualifies
+	 * a previously PPS-classified source for fixed PD. */
+	p->post_pps_soc_stop = p->last_reason &&
+		!strcmp(p->last_reason, PPS_EXIT_REASON_SOC);
 	pps_diag_pdo_once(p);
 	pps_enter(p, PPS_IDLE, NULL);
 }
@@ -1181,7 +1197,7 @@ static int pps_cp_step(struct erhai_pps *p, bool stall_due, bool *input_proven)
 
 /* ---- fixed 9 V PD ---- */
 /* the source's 9 V fixed PDO current in mA, 0 = no such PDO, <0 = unknown */
-static int pps_pd9v_pdo_ma(void)
+static int pps_pd9v_pdo_caps(int *five_ma)
 {
 	u32 pdo[PPS_PD_SRC_PDOS];
 	int i, n;
@@ -1189,6 +1205,9 @@ static int pps_pd9v_pdo_ma(void)
 	n = erhai_otg_adsp_src_pdos(pdo, ARRAY_SIZE(pdo));
 	if (n <= 0)
 		return n ? n : -ENODATA;
+	/* The transport requires the mandatory first vSafe5V PDO. */
+	if (five_ma)
+		*five_ma = (pdo[0] & 0x3ff) * 10;
 	for (i = 0; i < n; i++) {
 		if ((pdo[i] >> 30) == 3 && ((pdo[i] >> 28) & 3) == 0)
 			/* PPS APDO: 100 mV units in 24:17 / 15:8, 50 mA in 6:0 */
@@ -1213,71 +1232,251 @@ static int pps_pd9v_pdo_ma(void)
 	return 0;
 }
 
-static void pps_pd9v_drop(struct erhai_pps *p, const char *why)
+static int pps_pd9v_pdo_ma(void)
 {
-	int rc = pps_batt_set(PPS_PROP_BATT_SET_PDO, PPS_PD_FIXED_5V_MV);
-
-	if (!rc)
-		rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT, PPS_ICL_UNSUSPEND);
-	pr_info("erhai_pps: fixed PD back to 5 V (%s, rc=%d)\n", why, rc);
-	p->pd9v = -1;
+	return pps_pd9v_pdo_caps(NULL);
 }
 
-/*
- * A plain PD source (USB_REAL_TYPE PD, no PPS) that the serial ladder
- * declined: Android asks charger_pd for the 9 V fixed PDO (BATT_SET_PDO), the
- * ADSP never does it on its own, so the brick stays at 5 V x 2 A (~10 W, most
- * of it eaten by the system).  One request per plug, after the same identify
- * debounce the PPS path uses; back to 5 V if the pack leaves the temp window.
- */
+/* Fixed PD state is distinct from APDO/CP state. No GLINK wait while a
+ * physical pump is enabled. A timeout is not proof of a failed write. */
+#define PD9_WAIT_CONTRACT 1
+#define PD9_ACTIVE 2
+#define PD9_RESTORE 3
+#define PD9_LOCKED 4
+#define PD9_VERIFY_MS 6000
+#define PD9_RESTORE_ATTEMPTS 3
+struct pps_fixed_pd_owner {
+	int (*acquire)(u64);
+	int (*check)(u64);
+	void (*release)(u64);
+};
+
+static const struct pps_fixed_pd_owner *pps_fixed_pd_owner_get(void)
+{
+	static struct pps_fixed_pd_owner api;
+
+	if (!api.acquire) {
+		api.acquire = (void *)symbol_get(sc8547a_fixed_pd_acquire);
+		api.check = (void *)symbol_get(sc8547a_fixed_pd_check);
+		api.release = (void *)symbol_get(sc8547a_fixed_pd_release);
+		if (!api.acquire || !api.check || !api.release) {
+			if (api.acquire)
+				symbol_put(sc8547a_fixed_pd_acquire);
+			if (api.check)
+				symbol_put(sc8547a_fixed_pd_check);
+			if (api.release)
+				symbol_put(sc8547a_fixed_pd_release);
+			memset(&api, 0, sizeof(api));
+			return NULL;
+		}
+	}
+	return &api;
+}
+
+static void pps_pd9v_release(struct erhai_pps *p)
+{
+	const struct pps_fixed_pd_owner *a = pps_fixed_pd_owner_get();
+
+	if (a && p->pd9v_reserved)
+		a->release(p->pd9v_epoch);
+	p->pd9v_reserved = false;
+}
+
+static bool pps_pd9v_same_source(struct erhai_pps *p)
+{
+	u64 epoch;
+
+	return !pps_charge_epoch(&epoch) && epoch == p->pd9v_epoch;
+}
+
+/* Failure to read the epoch is not a physical disconnect. */
+static bool pps_pd9v_new_source(struct erhai_pps *p)
+{
+	u64 epoch;
+
+	return !pps_charge_epoch(&epoch) && epoch != p->pd9v_epoch;
+}
+
+static bool pps_pd9v_owner_ok(struct erhai_pps *p)
+{
+	const struct pps_fixed_pd_owner *a = pps_fixed_pd_owner_get();
+
+	return a && p->pd9v_reserved && pps_pd9v_same_source(p) &&
+	       !a->check(p->pd9v_epoch);
+}
+
+/* Read a fresh gauge and fail closed on every hold. The SOC stop is a
+ * fast-charge cutoff, not a second user charge limit. No system-only
+ * elevated contract is authorized without proved independent isolation. */
+static bool pps_pd9v_policy_ok(struct erhai_pps *p)
+{
+	int real = pps_usb_get(PPS_PROP_USB_REAL_TYPE);
+	int fct = pps_usb_get(PPS_PROP_USB_VOOC_FAST_CHG_TYPE);
+
+	return READ_ONCE(pps_pd9v_enable) && READ_ONCE(pps_enable) &&
+	       pps_usb_get(0) == 1 && fct >= 0 && fct < (int)pps_vooc_min &&
+	       (real == PPS_USB_TYPE_PD ||
+	        (real == PPS_USB_TYPE_PD_PPS && p->post_pps_soc_stop)) &&
+	       !pps_sc_delivering() && !pps_sc_identifying() &&
+	       !pps_read_battery(p) &&
+	       !erhai_otg_charge_inhibited_at_soc(p->soc) &&
+	       p->temp_c >= pps_temp_min_c && p->temp_c <= pps_temp_max_c &&
+	       p->vbat_mv >= (int)pps_vbat_min_mv &&
+	       p->vbat_mv < (int)pps_vbat_max_mv;
+}
+
+static void pps_pd9v_restore(struct erhai_pps *p, const char *why)
+{
+	pr_info("erhai_pps: fixed PD returning to 5 V (%s)\n", why);
+	p->pd9v = PD9_RESTORE;
+	p->pd9v_restore_attempts = 0;
+	p->pd9v_safe_samples = 0;
+	p->pd9v_restore_ack = false;
+	p->pd9v_deadline = 0;
+}
+
+static void pps_pd9v_restore_poll(struct erhai_pps *p)
+{
+	int rc;
+
+	/* Physical absence or a new epoch retires the prior owner's
+	 * software state without sending commands to a different source. */
+	if (pps_pd9v_new_source(p)) {
+		pps_pd9v_release(p);
+		p->pd9v = 0;
+		p->post_pps_soc_stop = false;
+		return;
+	}
+	if (!pps_pd9v_owner_ok(p) || pps_usb_get(0) != 1 ||
+	    pps_read_vbus(p))
+		return;
+	/* Even when the first sample is 5V, a timed-out 9V command may
+	 * arrive late. Send an explicit 5V restore first, then require
+	 * two consecutive nominal samples after an acknowledged restore. */
+	if (p->pd9v_restore_ack && p->pd9v_restore_attempts && p->pd9v_deadline &&
+	    time_after_eq(jiffies, p->pd9v_deadline) &&
+	    p->vbus_mv >= 4500 && p->vbus_mv <= 5500) {
+		if (++p->pd9v_safe_samples < 2)
+			return;
+		/* Keep conservative transition ICL; the normal input owner
+		 * may reconcile later. Never write an unconditional enable. */
+		pps_pd9v_release(p);
+		p->pd9v = -1;
+		pr_info("erhai_pps: fixed PD verified nominal 5 V\n");
+		return;
+	}
+	p->pd9v_safe_samples = 0;
+	if (p->pd9v_deadline && time_before(jiffies, p->pd9v_deadline))
+		return;
+	if (p->pd9v_restore_attempts >= PD9_RESTORE_ATTEMPTS) {
+		p->pd9v = PD9_LOCKED;
+		pr_warn("erhai_pps: fixed PD restore unverified, pump reservation retained until detach\n");
+		return;
+	}
+	p->pd9v_restore_attempts++;
+	rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT,
+			 p->pd9v_transition_ma * 1000);
+	if (!rc) {
+		if (!pps_pd9v_owner_ok(p))
+			rc = -ESTALE;
+		else
+			rc = pps_batt_set(PPS_PROP_BATT_SET_PDO, PPS_PD_FIXED_5V_MV);
+	}
+	p->pd9v_restore_ack = !rc;
+	p->pd9v_deadline = jiffies + msecs_to_jiffies(PD9_VERIFY_MS);
+	if (rc)
+		pr_warn("erhai_pps: fixed PD restore request rc=%d\n", rc);
+}
+
 static void pps_pd9v_poll(struct erhai_pps *p)
 {
-	int ma, rc;
+	const struct pps_fixed_pd_owner *a;
+	int five_ma = 0, ma, rc, icl;
+	u64 epoch;
 
-	if (!pps_pd9v_enable || p->pd9v < 0)
+	/* Always service an in-progress transition even if module parameters
+	 * changed or PPS would now be deployable. Never overlap contracts. */
+	if (p->pd9v == PD9_RESTORE) {
+		pps_pd9v_restore_poll(p);
 		return;
-
-	if (p->pd9v > 0) {
-		if (!pps_read_battery(p) &&
-		    (p->temp_c < pps_temp_min_c || p->temp_c > pps_temp_max_c))
-			pps_pd9v_drop(p, PPS_EXIT_REASON_TEMP);
+	}
+	if (p->pd9v == PD9_LOCKED)
+		return;
+	if (p->pd9v == PD9_WAIT_CONTRACT || p->pd9v == PD9_ACTIVE) {
+		if (!pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
+		    p->pd9v_user_ma != READ_ONCE(pps_pd9v_icl_ma) ||
+		    pps_read_vbus(p)) {
+			pps_pd9v_restore(p, "policy/owner/readback changed");
+			return;
+		}
+		if (p->vbus_mv < 8500 || p->vbus_mv > 9500 ||
+		    pps_usb_get(PPS_PROP_USB_REAL_TYPE) != PPS_USB_TYPE_PD) {
+			if (p->pd9v == PD9_WAIT_CONTRACT && p->vbus_mv <= 9500 &&
+			    time_before(jiffies, p->pd9v_deadline))
+				return;
+			pps_pd9v_restore(p, "fixed 9 V unconfirmed");
+			return;
+		}
+		if (p->pd9v == PD9_WAIT_CONTRACT) {
+			/* Apply final ICL only AFTER voltage and protocol readback. */
+			rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT,
+					 p->pd9v_icl_ma * 1000);
+			icl = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
+			if (icl <= 0 || icl > p->pd9v_icl_ma * 1000 ||
+			    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p)) {
+				pps_pd9v_restore(p, "final input limit unconfirmed");
+				return;
+			}
+			p->pd9v = PD9_ACTIVE;
+			pr_info("erhai_pps: fixed PD verified %d mV, ICL %d mA\n",
+				p->vbus_mv, icl / 1000);
+		}
 		return;
 	}
 
-	if (time_before(jiffies, p->plug_since + msecs_to_jiffies(pps_identify_ms)))
+	if (p->pd9v < 0 || !pps_pd9v_policy_ok(p) ||
+	    time_before(jiffies, p->plug_since + msecs_to_jiffies(pps_identify_ms)) ||
+	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500 ||
+	    pps_charge_epoch(&epoch))
 		return;
-	if (pps_usb_get(PPS_PROP_USB_REAL_TYPE) != PPS_USB_TYPE_PD)
+	a = pps_fixed_pd_owner_get();
+	if (!a || a->acquire(epoch))
 		return;
-	if (pps_usb_get(PPS_PROP_USB_VOOC_FAST_CHG_TYPE) >= (int)pps_vooc_min ||
-	    pps_sc_delivering() || pps_sc_identifying())
-		return;
-	if (erhai_otg_charge_inhibited() || pps_read_battery(p) ||
-	    p->soc >= (int)pps_soc_stop ||
-	    p->temp_c < pps_temp_min_c || p->temp_c > pps_temp_max_c)
-		return;
-
-	ma = pps_pd9v_pdo_ma();
-	/* Unknown source capability is not permission to request 9 V.
-	 * Keep the existing per-attachment fallback latch. */
-	if (ma <= 0) {
-		pr_info("erhai_pps: no verified 9 V fixed PDO (%d); staying at 5 V\n",
-			ma);
+	p->pd9v_epoch = epoch;
+	p->pd9v_reserved = true;
+	ma = pps_pd9v_pdo_caps(&five_ma);
+	p->pd9v_user_ma = READ_ONCE(pps_pd9v_icl_ma);
+	if (ma <= 0 || five_ma <= 0 || !p->pd9v_user_ma ||
+	    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
+	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500) {
+		pps_pd9v_release(p);
 		p->pd9v = -1;
+		pr_info("erhai_pps: fixed PD no verified usable 9 V PDO (%d)\n", ma);
 		return;
 	}
-	p->pd9v_icl_ma = min_t(unsigned int, ma, pps_pd9v_icl_ma);
-
-	rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT, p->pd9v_icl_ma * 1000);
-	if (!rc)
-		rc = pps_batt_set(PPS_PROP_BATT_SET_PDO, PPS_PD_FIXED_9V_MV);
+	/* Never request above standard 3A fixed-PD, source PDO, or user cap. */
+	p->pd9v_icl_ma = min3((unsigned int)ma, p->pd9v_user_ma, 3000U);
+	p->pd9v_transition_ma = min3((unsigned int)five_ma,
+					p->pd9v_icl_ma, 2000U);
+	rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT,
+			 p->pd9v_transition_ma * 1000);
+	icl = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
+	if (icl <= 0 || icl > p->pd9v_transition_ma * 1000 ||
+	    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p)) {
+		pps_pd9v_restore(p, "transition ICL unconfirmed");
+		return;
+	}
+	/* On timeout, the voltage request may have reached firmware:
+	 * reserve first and take the verified rollback path. */
+	rc = pps_batt_set(PPS_PROP_BATT_SET_PDO, PPS_PD_FIXED_9V_MV);
 	if (rc) {
-		pps_prop_err(p, "fixed PD 9 V request", rc);
-		pps_pd9v_drop(p, PPS_EXIT_REASON_SET_FAIL);
+		pps_pd9v_restore(p, "9 V request failed");
 		return;
 	}
-	pr_info("erhai_pps: fixed PD 9 V requested, icl %u mA (9 V PDO %d mA; soc %d%% t %d C)\n",
-		p->pd9v_icl_ma, ma, p->soc, p->temp_c);
-	p->pd9v = 1;
+	p->pd9v = PD9_WAIT_CONTRACT;
+	p->pd9v_deadline = jiffies + msecs_to_jiffies(PD9_VERIFY_MS);
+	pr_info("erhai_pps: fixed PD 9 V requested (PDO %d mA, user %u mA, selected %u mA)\n",
+		ma, p->pd9v_user_ma, p->pd9v_icl_ma);
 }
 
 /* ---- the poll ---- */
@@ -1373,12 +1572,26 @@ static void pps_poll(struct erhai_pps *p)
 		pps_finish_exit(p);
 		return;
 	}
-	if (!pps_enable)
+	if (!pps_enable && !p->pd9v_reserved)
 		return;
 
 	online = pps_usb_get(0);	/* USB_ONLINE */
 	if (pps_read_vbus(p) < 0)
 		online = -EINVAL;	/* ADSP not up yet -> treat as offline */
+	/* A known detach releases the reservation; unknown online never
+	 * authorizes a new PD/PPS transaction. */
+	if (p->pd9v_reserved) {
+		if ((online == 0 && p->vbus_mv < 1000) ||
+		    pps_pd9v_new_source(p)) {
+			pps_pd9v_release(p);
+			p->pd9v = 0;
+			p->post_pps_soc_stop = false;
+			p->plug_logged = false;
+		} else {
+			pps_pd9v_poll(p);
+			return;
+		}
+	}
 	if (pps_taper_reconnect(p, online))
 		return;
 
@@ -1389,6 +1602,7 @@ static void pps_poll(struct erhai_pps *p)
 		if (online <= 0) {
 			p->plug_logged = false;
 			p->pd9v = 0;
+			p->post_pps_soc_stop = false;
 			if (!online && p->vbus_mv < 1000)
 				p->pdo_diag_done = false;
 			return;
@@ -1794,8 +2008,9 @@ static void pps_ws(struct work_struct *work)
 	 * window); otherwise the normal telemetry cadence is fine.  A dropped
 	 * poll = a watchdog expiry self-clears REG_07, so this can only slow the
 	 * CP down, never strand it. */
-	schedule_delayed_work(&p->work,
-			      msecs_to_jiffies(fast ? pps_cp_feed_ms : pps_poll_ms));
+	if (!READ_ONCE(p->stopping))
+		schedule_delayed_work(&p->work,
+				      msecs_to_jiffies(fast ? pps_cp_feed_ms : pps_poll_ms));
 }
 
 
@@ -1808,8 +2023,9 @@ static int pps_state_show(struct seq_file *s, void *v)
 		   pps_enable, pps_state_names[p->state],
 		   p->last_reason ?: "-");
 	seq_printf(s, "pd9v %s icl %u mA\n",
-		   p->pd9v > 0 ? "on" : p->pd9v < 0 ? "done" : "-",
-		   p->pd9v_icl_ma);
+		   p->pd9v == PD9_ACTIVE ? "on" : p->pd9v == PD9_WAIT_CONTRACT ? "pending" :
+		   p->pd9v == PD9_RESTORE ? "restoring" : p->pd9v == PD9_LOCKED ? "unverified" :
+		   p->pd9v < 0 ? "done" : "-", p->pd9v_icl_ma);
 	seq_printf(s, "set volt %u mV curr %u mA target %u mA\n",
 		   p->set_volt_mv, p->set_curr_ma, p->target_curr_ma);
 	if (p->state > PPS_IDLE)
@@ -1884,10 +2100,24 @@ static void __exit erhai_pps_exit(void)
 
 	if (!p)
 		return;
-	mutex_lock(&pps_lock);
+	/* Do not synchronize delayed work while holding the lock that
+	 * the work must acquire. Prevent a racing self-requeue first. */
+	WRITE_ONCE(p->stopping, true);
 	cancel_delayed_work_sync(&p->work);
+	mutex_lock(&pps_lock);
+	if (p->pd9v_reserved) {
+		/* An uncertain elevated contract must never unblock CP enables.
+		 * Attempt one conservative 5V return, retaining reservation
+		 * until the SC attach worker confirms physical detach. */
+		if (p->pd9v != PD9_LOCKED) {
+			pps_pd9v_restore(p, "module unloading");
+			pps_pd9v_restore_poll(p);
+		}
+		if (p->pd9v_reserved)
+			pr_warn("erhai_pps: unload retains fixed-PD reservation until confirmed detach\n");
+	}
 	if (p->state != PPS_IDLE) {
-		if (!pps_cp_drop()) {
+		if (!pps_cp_drop() && !pps_verify_both_pumps_off()) {
 			if (pps_revert(p))
 				pr_err("erhai_pps: unload with 5 V cleanup unconfirmed\n");
 		}
