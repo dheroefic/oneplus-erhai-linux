@@ -2,6 +2,7 @@
 // Copyright (c) 2011-2018, The Linux Foundation. All rights reserved.
 // Copyright (c) 2018, Linaro Limited
 
+#include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
@@ -452,6 +453,12 @@ struct fastrpc_channel_ctx {
 	bool poll_mode_supported;
 	/* Per-channel sequence counter; incremented on every context allocation */
 	atomic_t ctx_seq;
+	/* Non-secure CDSP dynamic userspace RPC counters (host calls, NOT
+	 * hardware busy cycles). No model, address, payload or PID data. */
+	atomic64_t user_rpc_started;
+	atomic64_t user_rpc_inflight;
+	atomic64_t user_rpc_completed;
+	atomic64_t user_rpc_failed;
 	/*
 	 * erhai (b33 diagnostic): how many references this channel ever handed
 	 * out (fastrpc_channel_ctx_get) and how many were given back
@@ -2845,6 +2852,7 @@ static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
 	struct fastrpc_invoke_args *args = NULL;
 	struct fastrpc_invoke inv;
 	u32 nscalars;
+	bool count_rpc;
 	int err;
 
 	if (copy_from_user(&inv, argp, sizeof(inv)))
@@ -2864,7 +2872,23 @@ static int fastrpc_invoke(struct fastrpc_user *fl, char __user *argp)
 		}
 	}
 
+	/* Count only admitted, non-secure dynamic calls on Compute DSP.
+	 * An interrupted/timed-out host wait may leave the DSP working;
+	 * inflight therefore describes host calls only. */
+	count_rpc = fl->cctx->domain_id == CDSP_DOMAIN_ID &&
+		    !fl->is_secure_dev && inv.handle > FASTRPC_MAX_STATIC_HANDLE;
+	if (count_rpc) {
+		atomic64_inc(&fl->cctx->user_rpc_started);
+		atomic64_inc(&fl->cctx->user_rpc_inflight);
+	}
 	err = fastrpc_internal_invoke(fl, false, inv.handle, inv.sc, args);
+	if (count_rpc) {
+		if (err)
+			atomic64_inc(&fl->cctx->user_rpc_failed);
+		else
+			atomic64_inc(&fl->cctx->user_rpc_completed);
+		atomic64_dec(&fl->cctx->user_rpc_inflight);
+	}
 	kfree(args);
 
 	return err;
@@ -3467,6 +3491,32 @@ static struct platform_driver fastrpc_cb_driver = {
 	},
 };
 
+/* misc_register publishes dev_get_drvdata() == struct miscdevice *.
+ * Scope is intentionally non-secure CDSP only; no secure statistics
+ * or new character device are exposed. sysfs removal synchronizes
+ * readers before the channel's probe reference is put. */
+#define FASTRPC_RPC_COUNTER_ATTR(attr, field) \
+static ssize_t attr##_show(struct device *dev, struct device_attribute *a, char *buf) \
+{ \
+	struct fastrpc_device *fdev = miscdev_to_fdevice(dev_get_drvdata(dev)); \
+	return sysfs_emit(buf, "%lld\n", (long long)atomic64_read(&fdev->cctx->field)); \
+} \
+static DEVICE_ATTR_RO(attr)
+
+FASTRPC_RPC_COUNTER_ATTR(rpc_calls_started, user_rpc_started);
+FASTRPC_RPC_COUNTER_ATTR(rpc_calls_inflight, user_rpc_inflight);
+FASTRPC_RPC_COUNTER_ATTR(rpc_calls_completed, user_rpc_completed);
+FASTRPC_RPC_COUNTER_ATTR(rpc_calls_failed, user_rpc_failed);
+
+static struct attribute *fastrpc_cdsp_stats_attrs[] = {
+	&dev_attr_rpc_calls_started.attr,
+	&dev_attr_rpc_calls_inflight.attr,
+	&dev_attr_rpc_calls_completed.attr,
+	&dev_attr_rpc_calls_failed.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(fastrpc_cdsp_stats);
+
 static int fastrpc_device_register(struct device *dev, struct fastrpc_channel_ctx *cctx,
 				   bool is_secured, const char *domain)
 {
@@ -3481,6 +3531,8 @@ static int fastrpc_device_register(struct device *dev, struct fastrpc_channel_ct
 	fdev->cctx = cctx;
 	fdev->miscdev.minor = MISC_DYNAMIC_MINOR;
 	fdev->miscdev.fops = &fastrpc_fops;
+	if (cctx->domain_id == CDSP_DOMAIN_ID && !is_secured)
+		fdev->miscdev.groups = fastrpc_cdsp_stats_groups;
 	fdev->miscdev.name = devm_kasprintf(dev, GFP_KERNEL, "fastrpc-%s%s",
 					    domain, is_secured ? "-secure" : "");
 	if (!fdev->miscdev.name)
@@ -3711,6 +3763,10 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	 */
 	kref_init(&data->refcount);
 	atomic_set(&data->ctx_seq, 0);
+	atomic64_set(&data->user_rpc_started, 0);
+	atomic64_set(&data->user_rpc_inflight, 0);
+	atomic64_set(&data->user_rpc_completed, 0);
+	atomic64_set(&data->user_rpc_failed, 0);
 
 	rdev->dma_mask = &data->dma_mask;
 	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
