@@ -492,8 +492,7 @@ struct erhai_pps {
 	int			pd9v;
 	bool			pd9v_reserved;
 	bool			post_pps_soc_stop;
-	bool			post_pps_manual_stop;
-	bool			pd9v_system_only;
+		bool			pd9v_system_only;
 	u8			pd9v_attempted_modes;
 	u64			pd9v_epoch;
 	unsigned long		pd9v_deadline;
@@ -899,9 +898,6 @@ static void pps_finish_exit(struct erhai_pps *p)
 	 * a previously PPS-classified source for fixed PD. */
 	p->post_pps_soc_stop = p->last_reason &&
 		!strcmp(p->last_reason, PPS_EXIT_REASON_SOC);
-	p->post_pps_manual_stop = p->last_reason &&
-		!strcmp(p->last_reason, "user-policy-inhibit") &&
-		erhai_otg_manual_hold_requested();
 	pps_diag_pdo_once(p);
 	pps_enter(p, PPS_IDLE, NULL);
 }
@@ -1366,7 +1362,7 @@ static bool pps_pd9v_policy_ok(struct erhai_pps *p)
 	    pps_usb_get(0) != 1 || fct < 0 || fct >= (int)pps_vooc_min ||
 	    (real != PPS_USB_TYPE_PD &&
 	     !(real == PPS_USB_TYPE_PD_PPS &&
-	       (p->post_pps_soc_stop || (manual && p->post_pps_manual_stop)))) ||
+	       (p->post_pps_soc_stop || manual))) ||
 	    pps_sc_delivering() || pps_sc_identifying() ||
 	    pps_read_battery(p) ||
 	    p->temp_c < pps_temp_min_c || p->temp_c > pps_temp_max_c ||
@@ -1465,7 +1461,6 @@ static void pps_pd9v_restore_poll(struct erhai_pps *p)
 		pps_pd9v_release(p);
 		p->pd9v = 0;
 		p->post_pps_soc_stop = false;
-		p->post_pps_manual_stop = false;
 		p->pd9v_system_only = false;
 		p->pd9v_attempted_modes = 0;
 		return;
@@ -1621,6 +1616,10 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 
 	/* Pick the mode once before reserving. A hold transition while
 	 * a contract is active is handled by policy failure and rollback.
+	 * A newly attached PPS-classified source can already be at 5 V
+	 * with manual hold set. Actual 5 V and fresh sink snapshot,
+	 * not the previous PDO index, gate the request; the final
+	 * fixed PDO still needs distinct RDO + measured VBUS readback.
 	 */
 	p->pd9v_system_only = erhai_otg_manual_hold_requested();
 	if (p->pd9v < 0 &&
@@ -1628,7 +1627,6 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 		p->pd9v = 0;
 	if (p->pd9v < 0 || !pps_pd_role_stable(p) ||
 	    pps_pd_sink_snapshot(&rdo, &stamp) ||
-	    (p->pd9v_system_only && ((rdo >> 28) & 0xf) != 1) ||
 	    time_before(jiffies, p->plug_since + msecs_to_jiffies(pps_identify_ms)) ||
 	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500 ||
 	    pps_charge_epoch(&epoch) || !pps_pd9v_policy_ok(p))
@@ -1762,7 +1760,6 @@ static bool pps_taper_reconnect(struct erhai_pps *p, int online)
 	p->plug_logged = false;
 	p->pd9v = 0;
 	p->pd9v_attempted_modes = 0;
-	p->post_pps_manual_stop = false;
 	p->pd9v_system_only = false;
 	p->pdo_diag_done = false;
 	p->set_volt_mv = 0;
@@ -1799,7 +1796,6 @@ static void pps_poll(struct erhai_pps *p)
 			pps_pd9v_release(p);
 			p->pd9v = 0;
 			p->post_pps_soc_stop = false;
-			p->post_pps_manual_stop = false;
 			p->pd9v_system_only = false;
 			p->pd9v_attempted_modes = 0;
 			p->pd_role_gen_valid = false;
@@ -1822,7 +1818,6 @@ static void pps_poll(struct erhai_pps *p)
 				p->plug_logged = false;
 				p->pd9v = 0;
 				p->post_pps_soc_stop = false;
-				p->post_pps_manual_stop = false;
 				p->pd9v_system_only = false;
 				p->pd9v_attempted_modes = 0;
 				p->pdo_diag_done = false;
