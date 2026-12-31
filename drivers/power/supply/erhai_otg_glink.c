@@ -267,7 +267,12 @@ MODULE_PARM_DESC(thermal_inhibit, "Thermal safety hold; prohibit pack charging w
 static bool erhai_otg_cmd_inhibit;
 
 static int max_soc = ERHAI_CHGLIM_DEFAULT_MAXSOC;
-module_param(max_soc, int, 0644);
+static int erhai_max_soc_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops erhai_max_soc_ops = {
+	.set = erhai_max_soc_set,
+	.get = param_get_int,
+};
+module_param_cb(max_soc, &erhai_max_soc_ops, &max_soc, 0644);
 MODULE_PARM_DESC(max_soc, "Stop charging at this SoC %% (bypass, system on input); 0/100 = charge to full (default 80)");
 
 struct erhai_otg_set_msg {
@@ -435,6 +440,29 @@ static bool erhai_policy_effective(struct erhai_otg *otg)
 	       (max > 0 && max < 100 &&
 		(READ_ONCE(otg->chglim_state) < 0 ||
 		 READ_ONCE(otg->chglim_last_max) != max));
+}
+
+/* Serialize cap changes with its sample/publication worker. A new
+ * cap invalidates the cached decision before the next pump enable check.
+ * Keep the existing 0/100 semantics; UI validates its narrower range. */
+static int erhai_max_soc_set(const char *val, const struct kernel_param *kp)
+{
+	int max, ret = kstrtoint(val, 0, &max);
+
+	if (ret)
+		return ret;
+	if (max < 0 || max > 100)
+		return -EINVAL;
+	mutex_lock(&erhai_policy_lock);
+	if (READ_ONCE(max_soc) != max) {
+		WRITE_ONCE(max_soc, max);
+		if (erhai_policy_dev) {
+			WRITE_ONCE(erhai_policy_dev->chglim_last_max, -1);
+			mod_delayed_work(system_wq, &erhai_policy_dev->chglim_work, 0);
+		}
+	}
+	mutex_unlock(&erhai_policy_lock);
+	return 0;
 }
 
 static int erhai_thermal_vote_set(const char *val, const struct kernel_param *kp)
