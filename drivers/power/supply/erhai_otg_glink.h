@@ -36,6 +36,7 @@ int erhai_otg_adsp_usb_prop(u32 property);
  */
 int erhai_otg_adsp_prop_get(u32 opcode, u32 property);
 int erhai_otg_adsp_prop_set(u32 opcode, u32 property, u32 value);
+int erhai_otg_fixed_pd_set(u32 opcode, u32 property, u32 value, bool recovery);
 bool erhai_otg_charge_inhibited(void);
 bool erhai_otg_charge_inhibited_at_soc(int soc);
 /*
@@ -63,6 +64,10 @@ static inline bool erhai_otg_charge_inhibited_at_soc(int soc)
 	return true;
 }
 static inline int erhai_otg_adsp_prop_set(u32 opcode, u32 property, u32 value)
+{
+	return -ENODEV;
+}
+static inline int erhai_otg_fixed_pd_set(u32 opcode, u32 property, u32 value, bool recovery)
 {
 	return -ENODEV;
 }
