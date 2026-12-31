@@ -517,6 +517,12 @@ static struct sc8547a_device *sc8547_master_dev;
  * worker publishes a fresh epoch after explicit ADSP-offline -> online.
  * An ADC-only fallback, a voltage dip, or missing telemetry is not proof. */
 static atomic64_t sc8547_session_epoch = ATOMIC64_INIT(0);
+/* Fixed-PD ownership excludes both physical CP enables and a new
+ * serial arm. Never hold this mutex across GLINK transactions. */
+static DEFINE_MUTEX(sc8547_pd_owner_lock);
+static bool sc8547_pd_reserved;
+static bool sc8547_serial_arming;
+static u64 sc8547_pd_epoch;
 int sc8547a_get_charge_epoch(u64 *epoch)
 {
 	if (!READ_ONCE(sc8547_master_dev))
@@ -574,7 +580,27 @@ static int sc8547_read_byte(struct sc8547a_device *sc, u8 reg, u8 *val)
 
 static int sc8547_write_byte(struct sc8547a_device *sc, u8 reg, u8 val)
 {
-	int ret = i2c_smbus_write_byte_data(sc->client, reg, val);
+	bool enable = reg == SC8547_REG_07 && (val & SC8547_CHG_EN_MASK);
+	int ret;
+
+	/* A reset is a stop, not an enable, even if a stale read carried
+	 * the old CHG_EN bit into its register value. */
+	if (reg == SC8547_REG_07 && (val & SC8547_REG_RESET_MASK)) {
+		val &= ~SC8547_CHG_EN_MASK;
+		enable = false;
+	}
+	/* Central gate includes the slave's raw REG07 writes. Stops never
+	 * wait on this gate, and neither do unrelated watchdog writes. */
+	if (enable) {
+		mutex_lock(&sc8547_pd_owner_lock);
+		if (sc8547_pd_reserved || erhai_otg_charge_inhibited()) {
+			mutex_unlock(&sc8547_pd_owner_lock);
+			return -EBUSY;
+		}
+	}
+	ret = i2c_smbus_write_byte_data(sc->client, reg, val);
+	if (enable)
+		mutex_unlock(&sc8547_pd_owner_lock);
 
 	if (ret < 0)
 		dev_err(sc->dev, "write 0x%02x to reg 0x%02x failed: %d\n",
@@ -953,6 +979,57 @@ int sc8547a_pps_both_off(void)
 	return (master | slave) & SC8547_CHG_EN_MASK ? -EBUSY : 0;
 }
 EXPORT_SYMBOL_GPL(sc8547a_pps_both_off);
+
+/* Reserve a quiescent PD input path, not permission to charge the pack. */
+int sc8547a_fixed_pd_acquire(u64 epoch)
+{
+	struct sc8547a_device *sc;
+	int rc;
+
+	mutex_lock(&sc8547_pd_owner_lock);
+	sc = READ_ONCE(sc8547_master_dev);
+	if (!sc || sc8547_pd_reserved || sc8547_serial_arming ||
+	    epoch != atomic64_read(&sc8547_session_epoch) ||
+	    READ_ONCE(sc->fastchg_enable) || READ_ONCE(sc->fastchg_deliver)) {
+		rc = -EBUSY;
+		goto out;
+	}
+	rc = sc8547a_pps_both_off();
+	if (!rc) {
+		sc8547_pd_epoch = epoch;
+		WRITE_ONCE(sc8547_pd_reserved, true);
+	}
+out:
+	mutex_unlock(&sc8547_pd_owner_lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(sc8547a_fixed_pd_acquire);
+
+int sc8547a_fixed_pd_check(u64 epoch)
+{
+	struct sc8547a_device *sc;
+	int rc;
+
+	mutex_lock(&sc8547_pd_owner_lock);
+	sc = READ_ONCE(sc8547_master_dev);
+	rc = !sc || sc8547_serial_arming ||
+	     READ_ONCE(sc->fastchg_enable) || READ_ONCE(sc->fastchg_deliver) ||
+	     !sc8547_pd_reserved || sc8547_pd_epoch != epoch ||
+	     atomic64_read(&sc8547_session_epoch) != epoch ?
+	     -ESTALE : sc8547a_pps_both_off();
+	mutex_unlock(&sc8547_pd_owner_lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(sc8547a_fixed_pd_check);
+
+void sc8547a_fixed_pd_release(u64 epoch)
+{
+	mutex_lock(&sc8547_pd_owner_lock);
+	if (sc8547_pd_reserved && sc8547_pd_epoch == epoch)
+		WRITE_ONCE(sc8547_pd_reserved, false);
+	mutex_unlock(&sc8547_pd_owner_lock);
+}
+EXPORT_SYMBOL_GPL(sc8547a_fixed_pd_release);
 
 bool sc8547a_pps_cp_engaged(void)
 {
@@ -2034,7 +2111,17 @@ static void sc8547_vooc_reset_state(struct sc8547a_device *sc)
  */
 static void sc8547_vooc_arm_hw(struct sc8547a_device *sc)
 {
-	int ret = wcd939x_usbss_dpdm_switch_fast_charge(true);
+	int ret;
+
+	mutex_lock(&sc8547_pd_owner_lock);
+	if (sc8547_pd_reserved || sc8547_serial_arming) {
+		mutex_unlock(&sc8547_pd_owner_lock);
+		sc->auto_state = SC_AUTO_DECLINED;
+		return;
+	}
+	sc8547_serial_arming = true;
+	mutex_unlock(&sc8547_pd_owner_lock);
+	ret = wcd939x_usbss_dpdm_switch_fast_charge(true);
 
 	/*
 	 * -EBUSY = DisplayPort alt-mode owns the USBSS switches. A DP sink is
@@ -2044,7 +2131,7 @@ static void sc8547_vooc_arm_hw(struct sc8547a_device *sc)
 	if (ret == -EBUSY) {
 		dev_info(sc->dev, "DP alt-mode active — skipping VOOC arm\n");
 		sc->auto_state = SC_AUTO_DECLINED;
-		return;
+		goto arm_done;
 	}
 
 	if (ret && ret != -ENODEV)
@@ -2074,6 +2161,10 @@ static void sc8547_vooc_arm_hw(struct sc8547a_device *sc)
 	}
 
 	sc8547_send_handshake(sc);
+arm_done:
+	mutex_lock(&sc8547_pd_owner_lock);
+	sc8547_serial_arming = false;
+	mutex_unlock(&sc8547_pd_owner_lock);
 }
 
 /*
@@ -2438,6 +2529,13 @@ static void sc8547_attach_work(struct work_struct *work)
 		dev_info(sc->dev, "charger attach (vbus %d mV), settling\n", vbus);
 	} else if (!present && sc->vbus_was_present) {
 		sc->adsp_confirmed_detach = adsp_online == 0;
+		/* A proven physical detach may release a failed/abandoned
+		 * fixed contract, including after the PPS module is removed. */
+		if (adsp_online == 0 && sc == READ_ONCE(sc8547_master_dev)) {
+			mutex_lock(&sc8547_pd_owner_lock);
+			WRITE_ONCE(sc8547_pd_reserved, false);
+			mutex_unlock(&sc8547_pd_owner_lock);
+		}
 		/* detach edge: restore USB route, disarm the PHY */
 		sc8547_reset_voocphy(sc);	/* also drops REG_07 (CP off) */
 		wcd939x_usbss_dpdm_switch_fast_charge(false);
@@ -2878,7 +2976,13 @@ static int sc8547_fastchg_set(void *data, u64 val)
 {
 	struct sc8547a_device *sc = data;
 
-	sc->fastchg_enable = !!val;
+	mutex_lock(&sc8547_pd_owner_lock);
+	if (val && sc8547_pd_reserved) {
+		mutex_unlock(&sc8547_pd_owner_lock);
+		return -EBUSY;
+	}
+	WRITE_ONCE(sc->fastchg_enable, !!val);
+	mutex_unlock(&sc8547_pd_owner_lock);
 	if (sc->fastchg_enable)
 		dev_warn(sc->dev,
 			 "fastchg_enable set: adapter will ramp Vbus; CC policy (stage 2b) not yet wired\n");
@@ -2903,7 +3007,13 @@ static int sc8547_deliver_set(void *data, u64 val)
 {
 	struct sc8547a_device *sc = data;
 
-	sc->fastchg_deliver = !!val;
+	mutex_lock(&sc8547_pd_owner_lock);
+	if (val && sc8547_pd_reserved) {
+		mutex_unlock(&sc8547_pd_owner_lock);
+		return -EBUSY;
+	}
+	WRITE_ONCE(sc->fastchg_deliver, !!val);
+	mutex_unlock(&sc8547_pd_owner_lock);
 	if (sc->fastchg_deliver) {
 		dev_warn(sc->dev,
 			 "fastchg_deliver ARMED: CP will deliver current at Vbus window (curr code %u); backstop vbat %d mV\n",
