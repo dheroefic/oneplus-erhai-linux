@@ -496,6 +496,9 @@ struct erhai_pps {
 	unsigned long		pd9v_deadline;
 	unsigned int		pd9v_transition_ma;
 	unsigned int		pd9v_pdo_index;
+	unsigned int		pd9v_five_ma;
+	int			pd9v_saved_icl;
+	unsigned long		pd9v_restore_stamp;
 	unsigned long		pd9v_request_stamp;
 	unsigned long		pd9v_last_stamp;
 	unsigned int		pd9v_confirm_samples;
@@ -1372,6 +1375,55 @@ static void pps_pd9v_restore(struct erhai_pps *p, const char *why)
 	p->pd9v_deadline = 0;
 }
 
+static int pps_pd_sink_snapshot(u32 *rdo, unsigned long *stamp);
+
+/* On confirmed rollback, restore only our own 500 mA transition vote.
+ * Never override a different owner or a lower thermal/firmware limit. */
+static void pps_pd9v_restore_input(struct erhai_pps *p)
+{
+	unsigned long stamp;
+	u32 rdo;
+	unsigned int limit;
+	int rc, live;
+
+	if (p->pd9v_saved_icl <= 0 ||
+	    pps_pd_sink_snapshot(&rdo, &stamp) ||
+	    !time_after(stamp, p->pd9v_restore_stamp) ||
+	    ((rdo >> 28) & 0xf) != 1 ||
+	    !pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen ||
+	    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
+	    p->pd9v_user_ma != READ_ONCE(pps_pd9v_icl_ma) ||
+	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500)
+		return;
+
+	limit = min3((unsigned int)p->pd9v_saved_icl,
+		     p->pd9v_five_ma * 1000, p->pd9v_user_ma * 1000);
+	limit = min(limit, 3000000U);
+	live = pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
+	if (live != p->pd9v_transition_ma * 1000 || limit <= live ||
+	    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
+	    !pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen)
+		return;
+
+	rc = erhai_otg_fixed_pd_set(PPS_USB_OP_SET,
+				   PPS_PROP_USB_INPUT_CURR_LIMIT, limit, false);
+	live = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
+	if (!rc && live > 0 && live <= limit) {
+		pr_info("erhai_pps: nominal 5 V restored prior input limit %d mA\n",
+			live / 1000);
+		return;
+	}
+	/* Uncertain upward ACK/readback: lower conservatively while we
+	 * still own this exact source; never retry the increase. */
+	if (pps_pd9v_owner_ok(p) && pps_pd_role_stable(p) &&
+	    p->pd_role_gen == p->pd_attempt_gen)
+		erhai_otg_fixed_pd_set(PPS_USB_OP_SET,
+				       PPS_PROP_USB_INPUT_CURR_LIMIT,
+				       p->pd9v_transition_ma * 1000, true);
+	pr_warn("erhai_pps: fixed PD 5 V input restore unconfirmed rc=%d live=%d\n",
+		rc, live);
+}
+
 static void pps_pd9v_restore_poll(struct erhai_pps *p)
 {
 	int rc, current_icl;
@@ -1395,8 +1447,8 @@ static void pps_pd9v_restore_poll(struct erhai_pps *p)
 	    p->vbus_mv >= 4500 && p->vbus_mv <= 5500) {
 		if (++p->pd9v_safe_samples < 2)
 			return;
-		/* Keep conservative transition ICL; the normal input owner
-		 * may reconcile later. Never write an unconditional enable. */
+		/* Only restore a prior safe vote when every policy agrees. */
+		pps_pd9v_restore_input(p);
 		pps_pd9v_release(p);
 		p->pd9v = -1;
 		pr_info("erhai_pps: fixed PD verified nominal 5 V\n");
@@ -1419,9 +1471,11 @@ static void pps_pd9v_restore_poll(struct erhai_pps *p)
 	if (!rc) {
 		if (!pps_pd9v_owner_ok(p))
 			rc = -ESTALE;
-		else
+		else {
+			p->pd9v_restore_stamp = jiffies;
 			rc = erhai_otg_fixed_pd_set(PPS_BATT_OP_SET, PPS_PROP_BATT_SET_PDO,
 						PPS_PD_FIXED_5V_MV, true);
+		}
 	}
 	p->pd9v_restore_ack = !rc;
 	p->pd9v_deadline = jiffies + msecs_to_jiffies(PD9_RESTORE_VERIFY_MS);
@@ -1457,7 +1511,8 @@ static bool pps_pd9v_confirm(struct erhai_pps *p, u32 rdo, unsigned long stamp)
 	}
 	if (stamp != p->pd9v_last_stamp) {
 		p->pd9v_last_stamp = stamp;
-		p->pd9v_confirm_samples++;
+		if (p->pd9v_confirm_samples < 2)
+			p->pd9v_confirm_samples++;
 	}
 	return p->pd9v_confirm_samples >= 2;
 }
@@ -1554,6 +1609,8 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	}
 	/* Never request above standard 3A fixed-PD, source PDO, or user cap. */
 	p->pd9v_icl_ma = min3((unsigned int)ma, p->pd9v_user_ma, 3000U);
+	p->pd9v_five_ma = min((unsigned int)five_ma, 3000U);
+	p->pd9v_saved_icl = pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
 	p->pd9v_transition_ma = min3((unsigned int)five_ma,
 					p->pd9v_icl_ma, 500U);
 	rc = erhai_otg_fixed_pd_set(PPS_USB_OP_SET, PPS_PROP_USB_INPUT_CURR_LIMIT,
