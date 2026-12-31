@@ -620,6 +620,8 @@ static bool sc8547_check_device_id(struct sc8547a_device *sc)
 
 static int sc8547_set_chg_enable(struct sc8547a_device *sc, bool enable)
 {
+	if (enable && erhai_otg_charge_inhibited())
+		return -EPERM;
 	return sc8547_write_byte(sc, SC8547_REG_07, enable ? 0x80 : 0x00);
 }
 
@@ -787,10 +789,30 @@ static int sc8547_svooc_hw_setting(struct sc8547a_device *sc)
 	return 0;
 }
 
+/* Do not disable a converter watchdog until CHG_EN is read back clear. */
+static int sc8547_stop_verified(struct sc8547a_device *sc, u8 off)
+{
+	bool enabled;
+	int ret;
+
+	ret = sc8547_write_byte(sc, SC8547_REG_07, off);
+	if (ret)
+		return ret;
+	ret = sc8547_get_chg_enable(sc, &enabled);
+	if (ret)
+		return ret;
+	return enabled ? -EIO : 0;
+}
+
 /* Tear down the VOOC PHY on unplug / fastchg exit. */
 static int sc8547_reset_voocphy(struct sc8547a_device *sc)
 {
-	sc8547_write_byte(sc, SC8547_REG_07, 0x00);	/* CP off */
+	int ret = sc8547_stop_verified(sc, 0x00);
+
+	if (ret) {
+		dev_warn_ratelimited(sc->dev, "CP off unconfirmed: %d; watchdog retained\n", ret);
+		return ret;
+	}
 	sc8547_update_bits(sc, SC8547_REG_09, SC8547_WATCHDOG_MASK,
 			   SC8547_WATCHDOG_DIS);
 	sc8547_write_byte(sc, SC8547_REG_00, 0x20 | (sc->ovp_reg & 0x1f));
@@ -841,13 +863,14 @@ static void sc8547_reset_vooc_protocol(struct sc8547a_device *sc)
  * window or REG_07 self-clears and the CP drops out on its own (safety).
  */
 static bool pps_cp_engaged;
+static bool pps_stop_pending; /* do not feed or re-arm an unconfirmed stop */
 static bool pps_adc_hold;	/* keep the ADC on across drops (PPS session) */
 static bool pps_slave_engaged;	/* PPS path asked the slave CP to close */
 static bool sc8547_slave_is_on(void);	/* defined in the slave section below */
 static void sc8547_slave_feed_wd(void);
-static void sc8547_slave_reset(void);
+static int sc8547_slave_reset(void);
 
-void sc8547a_pps_cp_disengage(void);	/* defined below, called by feed()'s drop path */
+int sc8547a_pps_cp_disengage(void);	/* defined below, called by feed()'s drop path */
 
 /* Snapshot the chip's own VBUS/VBAT/IBUS ADCs (V is upstream of the CP). */
 int sc8547a_pps_snapshot(int *vbus_mv, int *vbat_mv, int *ibus_ma)
@@ -892,6 +915,29 @@ int sc8547a_pps_regs(u8 *r06, u8 *r07)
 }
 EXPORT_SYMBOL_GPL(sc8547a_pps_regs);
 
+/* Diagnostic only. Unknown/missing hardware never counts as off.
+ * This snapshot is not a lock against another owner's later enable. */
+int sc8547a_pps_both_off(void)
+{
+	u8 master, slave;
+	int ret;
+
+	if (!sc8547_master_dev || !sc8547_slave_dev)
+		return -ENODEV;
+	if (READ_ONCE(pps_cp_engaged) || READ_ONCE(pps_slave_engaged) ||
+	    READ_ONCE(pps_stop_pending) || sc8547a_fastchg_delivering() ||
+	    sc8547a_fastchg_identifying())
+		return -EBUSY;
+	ret = sc8547_read_byte(sc8547_master_dev, SC8547_REG_07, &master);
+	if (ret)
+		return ret;
+	ret = sc8547_read_byte(sc8547_slave_dev, SC8547_REG_07, &slave);
+	if (ret)
+		return ret;
+	return (master | slave) & SC8547_CHG_EN_MASK ? -EBUSY : 0;
+}
+EXPORT_SYMBOL_GPL(sc8547a_pps_both_off);
+
 bool sc8547a_pps_cp_engaged(void)
 {
 	return pps_cp_engaged;
@@ -915,6 +961,8 @@ int sc8547a_pps_cp_engage(int *need_mv)
 		return -ENODEV;
 	if (sc8547a_fastchg_delivering() || sc8547_slave_is_on())
 		return -EBUSY;	/* serial VOOC / slave owns the CP */
+	if (pps_stop_pending)
+		return -EIO;
 	if (pps_cp_engaged)
 		return 0;
 
@@ -932,7 +980,10 @@ int sc8547a_pps_cp_engage(int *need_mv)
 
 	sc8547_svooc_hw_setting(sc);
 	sc8547_write_byte(sc, SC8547_REG_09, 0x13);	/* watchdog 1000 ms */
-	sc8547_set_chg_enable(sc, true);
+	if (erhai_otg_charge_inhibited())
+		return -EPERM;
+	if (sc8547_set_chg_enable(sc, true))
+		return -EIO;
 	pps_cp_engaged = true;
 	dev_info(sc->dev,
 		 "PPS CP: master engaged 2:1 (vbus %d mV vbat %d mV diff %d mV)\n",
@@ -954,6 +1005,8 @@ int sc8547a_pps_cp_feed(int *vbus_mv, int *vbat_mv)
 
 	if (!sc || !pps_cp_engaged)
 		return -ENODEV;
+	if (pps_stop_pending)
+		return -EIO;
 	vbus = sc8547_get_vbus(sc);
 	vbat = sc8547_get_vbat(sc);
 	if (vbus < 0 || vbat < 0)
@@ -967,7 +1020,8 @@ int sc8547a_pps_cp_feed(int *vbus_mv, int *vbat_mv)
 	    diff > SC8547_CP_RESTART_MARGIN_CEIL_MV)
 		goto drop;
 	sc8547_write_byte(sc, SC8547_REG_09, 0x13);
-	sc8547_set_chg_enable(sc, true);
+	if (erhai_otg_charge_inhibited() || sc8547_set_chg_enable(sc, true))
+		goto drop;
 	if (pps_slave_engaged)
 		sc8547_slave_feed_wd();
 	return 0;
@@ -977,27 +1031,27 @@ drop:
 }
 EXPORT_SYMBOL_GPL(sc8547a_pps_cp_feed);
 
-void sc8547a_pps_cp_disengage(void)
+int sc8547a_pps_cp_disengage(void)
 {
 	struct sc8547a_device *sc = sc8547_master_dev;
+	int slave_ret = 0, master_ret;
 
-	/* never leave the slave switching without the master */
+	pps_stop_pending = true;
 	if (pps_slave_engaged) {
-		pps_slave_engaged = false;
-		sc8547_slave_reset();
+		slave_ret = sc8547_slave_reset();
+		if (!slave_ret)
+			pps_slave_engaged = false;
 	}
+	/* Attempt both stops and do not feed either watchdog while pending. */
+	master_ret = sc ? sc8547_reset_voocphy(sc) : -ENODEV;
+	if (slave_ret || master_ret)
+		return slave_ret ?: master_ret;
 	pps_cp_engaged = false;
-	if (!sc)
-		return;
-	/* full teardown mirrors the VOOC exit path (reset_voocphy): CP off,
-	 * watchdog off, OCP/OVP and ADC back to base defaults. */
-	sc8547_reset_voocphy(sc);
-	/* ...except the ADC while the PPS session is still up: engage() and the
-	 * engine steer on these ADCs, and with the ADC off they read the last
-	 * conversion forever (lab Experiment 4: 855 identical samples). */
+	pps_stop_pending = false;
 	if (pps_adc_hold)
 		sc8547_set_adc_enable(sc, true);
 	dev_info(sc->dev, "PPS CP: master disengaged - buck path restored\n");
+	return 0;
 }
 EXPORT_SYMBOL_GPL(sc8547a_pps_cp_disengage);
 
@@ -1061,6 +1115,8 @@ static void sc8547_slave_cp_enable(struct sc8547a_device *master, bool on)
 
 	if (!sc)
 		return;
+	if (on && erhai_otg_charge_inhibited())
+		on = false;
 	if (on) {
 		sc8547_write_byte(sc, SC8547_REG_09, 0x13);	/* WD 1000ms (as master) */
 		sc8547_write_byte(sc, SC8547_REG_11, 0x80);	/* ADC on (else ibus reads 0) */
@@ -1110,18 +1166,24 @@ static bool sc8547_slave_is_on(void)
 }
 
 /* Drop the slave CP + ADC on teardown / hand-back. */
-static void sc8547_slave_reset(void)
+static int sc8547_slave_reset(void)
 {
 	struct sc8547a_device *sc = sc8547_slave_dev;
+	int ret;
 
 	if (!sc)
-		return;
-	sc8547_write_byte(sc, SC8547_REG_07, SC8547_SLAVE_CP_OFF);	/* CP off */
-	sc8547_update_bits(sc, SC8547_REG_09, SC8547_WATCHDOG_MASK,
-			   SC8547_WATCHDOG_DIS);
-	sc8547_write_byte(sc, SC8547_REG_11, 0x00);			/* ADC off */
+		return pps_slave_engaged ? -ENODEV : 0;
+	ret = sc8547_stop_verified(sc, SC8547_SLAVE_CP_OFF);
+	if (ret) {
+		dev_warn_ratelimited(sc->dev, "slave CP off unconfirmed: %d; watchdog retained\n", ret);
+		return ret;
+	}
+	ret = sc8547_update_bits(sc, SC8547_REG_09, SC8547_WATCHDOG_MASK,
+				 SC8547_WATCHDOG_DIS);
+	if (ret)
+		return ret;
+	return sc8547_write_byte(sc, SC8547_REG_11, 0x00);
 }
-
 /*
  * Second pump for the PPS path.  The vendor's virtual_cp runs both SC8547A
  * in parallel; one pump alone needs vbus - 2*vbat near its 700 mV ceiling at
@@ -1138,7 +1200,8 @@ int sc8547a_pps_slave_engage(void)
 
 	if (!sc || !sc8547_slave_dev)
 		return -ENODEV;
-	if (!pps_cp_engaged || sc8547a_fastchg_delivering())
+	if (pps_stop_pending || !pps_cp_engaged || sc8547a_fastchg_delivering() ||
+	    erhai_otg_charge_inhibited())
 		return -EBUSY;
 	if (!pps_slave_engaged)
 		sc8547_slave_hw_setting(sc);
@@ -1148,14 +1211,21 @@ int sc8547a_pps_slave_engage(void)
 }
 EXPORT_SYMBOL_GPL(sc8547a_pps_slave_engage);
 
-void sc8547a_pps_slave_disengage(void)
+int sc8547a_pps_slave_disengage(void)
 {
+	int ret;
+
 	if (!pps_slave_engaged)
-		return;
+		return 0;
+	ret = sc8547_slave_reset();
+	if (ret) {
+		pps_stop_pending = true;
+		return ret;
+	}
 	pps_slave_engaged = false;
-	sc8547_slave_reset();
 	if (sc8547_master_dev)
 		dev_info(sc8547_master_dev->dev, "PPS CP: slave disengaged\n");
+	return 0;
 }
 EXPORT_SYMBOL_GPL(sc8547a_pps_slave_disengage);
 
@@ -1532,7 +1602,8 @@ static void vooc_handle_is_vbus_ok(struct sc8547a_device *sc)
 		sc->vooc_vbus_status, sc->fastchg_deliver, sc->cp_enabled);
 
 	/* Stage-1 safety: never latch NORMAL unless real delivery is armed. */
-	if (sc->vooc_vbus_status == SC_VBUS_NORMAL && !sc->fastchg_deliver)
+	if (sc->vooc_vbus_status == SC_VBUS_NORMAL &&
+	    (!sc->fastchg_deliver || erhai_otg_charge_inhibited()))
 		sc->vooc_vbus_status = SC_VBUS_HIGH;
 
 	switch (sc->vooc_vbus_status) {
@@ -1562,9 +1633,11 @@ static void vooc_handle_is_vbus_ok(struct sc8547a_device *sc)
 	 * vendor likewise does only set_chg_enable + monitor here, not hw_setting.
 	 */
 	if (sc->vooc_vbus_status == SC_VBUS_NORMAL && sc->fastchg_deliver &&
-	    sc->hw_profile_set && !sc->cp_enabled) {
+	    sc->hw_profile_set && !sc->cp_enabled &&
+	    !erhai_otg_charge_inhibited()) {
 		sc8547_write_byte(sc, SC8547_REG_09, 0x13);	/* watchdog 1000ms */
-		sc8547_set_chg_enable(sc, true);
+		if (sc8547_set_chg_enable(sc, true))
+			return;
 		sc->cp_enabled = true;
 		/*
 		 * The slave CP is NOT closed here: at cold CP-close Vbus-2*Vbat is
@@ -1586,7 +1659,8 @@ static void vooc_handle_is_vbus_ok(struct sc8547a_device *sc)
  */
 static void vooc_handle_ask_current_level(struct sc8547a_device *sc)
 {
-	u8 cur = sc->fastchg_deliver ? sc->fastchg_curr_code : 0;
+	u8 cur = sc->fastchg_deliver && !erhai_otg_charge_inhibited() ?
+		sc->fastchg_curr_code : 0;
 
 	vooc_write_mesg_mask(TX0_DET_BIT3_MASK, &sc->voocphy_tx_buff[0], (cur >> 6) & 1);
 	vooc_write_mesg_mask(TX0_DET_BIT4_MASK, &sc->voocphy_tx_buff[0], (cur >> 5) & 1);
@@ -2153,6 +2227,11 @@ static void sc8547_auto_identify_tick(struct sc8547a_device *sc)
 	const struct sc8547_curve_row *curve;
 	int soc, temp_ddc, vbat, cell_mv = -1, vref, len, idx, ret;
 
+	if (erhai_otg_charge_inhibited()) {
+		sc8547_auto_decline(sc, "charging inhibited by policy");
+		return;
+	}
+
 	if (!sc->adapter_check_ok) {
 		if (time_before(jiffies, sc->auto_identify_deadline))
 			return;
@@ -2378,6 +2457,18 @@ static void sc8547_attach_work(struct work_struct *work)
 		int cvbat;				/* the reference for CC/CV */
 
 		gret = sc8547_read_gauge(sc, &gsoc, &gtemp, &gvbat);
+		/* No direct charging without a live pack safety reference. */
+		if (erhai_otg_charge_inhibited() || gret ||
+		    gsoc < 0 || gsoc > 100) {
+			sc8547_slave_cp_enable(sc, false);
+			sc8547_set_chg_enable(sc, false);
+			sc->cp_enabled = false;
+			sc->fastchg_deliver = false;
+			if (sc->auto_state == SC_AUTO_DELIVER)
+				sc8547_auto_finish(sc, "policy inhibit or gauge unavailable");
+			goto reschedule;
+		}
+
 		/*
 		 * CC/CV reference = the CELL voltage (gauge) while it is readable;
 		 * the CP's own reading only as the fallback.  See the backstop
@@ -2468,9 +2559,11 @@ static void sc8547_attach_work(struct work_struct *work)
 			 */
 			if (margin >= SC8547_CP_RESTART_MARGIN_MV &&
 			    margin <= SC8547_CP_RESTART_MARGIN_CEIL_MV &&
-			    cvbat < SC8547_VBAT_CV_CEILING_MV) {
+			    cvbat < SC8547_VBAT_CV_CEILING_MV &&
+			    !erhai_otg_charge_inhibited()) {
 				sc8547_write_byte(sc, SC8547_REG_09, 0x13);
-				sc8547_set_chg_enable(sc, true);
+				if (sc8547_set_chg_enable(sc, true))
+					goto reschedule;
 				dev_warn(sc->dev,
 					 "fastchg: CHG_EN self-cleared, re-enabled (vbus %d mV vbat %d mV margin %d mV REG06=0x%02x)\n",
 					 vbus, cvbat, margin, r6);
