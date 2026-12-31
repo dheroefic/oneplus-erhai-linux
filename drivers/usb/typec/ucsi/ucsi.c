@@ -12,6 +12,8 @@
 #include <linux/module.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
+#include <linux/jiffies.h>
+#include <linux/spinlock.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_tbt.h>
 
@@ -844,6 +846,52 @@ static void ucsi_unregister_altmodes(struct ucsi_connector *con, u8 recipient)
 	}
 }
 
+/* Erhai has one physical Type-C port. Read-only, coherent snapshot of
+ * the latest successful connector status, never a role/mux write.
+ * Do not infer a power-sink role from the USB data role. */
+static DEFINE_SPINLOCK(erhai_pd_snapshot_lock);
+static u32 erhai_pd_rdo;
+static unsigned long erhai_pd_stamp;
+static bool erhai_pd_sink;
+
+static bool erhai_pd_connector(struct ucsi_connector *con)
+{
+	return con->num == 1 &&
+	       !strcmp(dev_name(con->ucsi->dev), "pmic_glink.ucsi.0");
+}
+
+static void erhai_pd_publish(struct ucsi_connector *con, int len)
+{
+	unsigned long flags;
+
+	if (!erhai_pd_connector(con))
+		return;
+	spin_lock_irqsave(&erhai_pd_snapshot_lock, flags);
+	/* RDO occupies bits 32..63. Short/error responses are unknown. */
+	erhai_pd_sink = len >= 8 && UCSI_CONSTAT(con, CONNECTED) &&
+		is_sink(UCSI_CONSTAT(con, PWR_DIR)) &&
+		UCSI_CONSTAT(con, PWR_OPMODE) == UCSI_CONSTAT_PWR_OPMODE_PD;
+	erhai_pd_rdo = erhai_pd_sink ? UCSI_CONSTAT(con, RDO) : 0;
+	erhai_pd_stamp = jiffies;
+	spin_unlock_irqrestore(&erhai_pd_snapshot_lock, flags);
+}
+
+int erhai_ucsi_pd_sink_snapshot(u32 *rdo, unsigned long *stamp)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&erhai_pd_snapshot_lock, flags);
+	ret = erhai_pd_sink &&
+	      time_before(jiffies, erhai_pd_stamp + msecs_to_jiffies(8000)) ?
+	      0 : -ENODATA;
+	*rdo = ret ? 0 : erhai_pd_rdo;
+	*stamp = erhai_pd_stamp;
+	spin_unlock_irqrestore(&erhai_pd_snapshot_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(erhai_ucsi_pd_sink_snapshot);
+
 static int ucsi_get_connector_status(struct ucsi_connector *con, bool conn_ack)
 {
 	u64 command = UCSI_GET_CONNECTOR_STATUS | UCSI_CONNECTOR_NUMBER(con->num);
@@ -853,6 +901,7 @@ static int ucsi_get_connector_status(struct ucsi_connector *con, bool conn_ack)
 
 	ret = ucsi_send_command_common(con->ucsi, command, &con->status, size,
 				       NULL, 0, conn_ack);
+	erhai_pd_publish(con, ret);
 
 	return ret < 0 ? ret : 0;
 }
@@ -2029,6 +2078,8 @@ out_unlock:
 static void ucsi_unregister_port(struct ucsi_connector *con)
 {
 	struct ucsi_work *uwork;
+
+	erhai_pd_publish(con, -ENODEV);
 
 	if (con->wq) {
 		mutex_lock(&con->lock);
