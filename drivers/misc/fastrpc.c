@@ -170,12 +170,13 @@ MODULE_PARM_DESC(erhai_residue_holders,
  * can hold an IOVA range -- coherent buffers and dma-buf mappings -- prints its
  * call site and size, and the free paths print the same call-site string, so
  * `allocs per tag - frees per tag` names the path that never returns its ranges.
- * Turn it off (`erhai_alloc_report=0`) to get exactly the b76 log volume.
+ * Per-operation accounting is now opt-in. Set erhai_alloc_report=1 to
+ * trace a leak; process-level IOVA residue accounting remains independent.
  */
-static bool erhai_alloc_report = true;
+static bool erhai_alloc_report;
 module_param(erhai_alloc_report, bool, 0644);
 MODULE_PARM_DESC(erhai_alloc_report,
-	"erhai: print every IOVA-bearing allocation with its call site (default 1; 0 == b76 logging)");
+	"erhai: trace every IOVA-bearing alloc/free (default 0; 1 enables per-operation diagnostics)");
 
 /* Retrives number of input buffers from the scalars parameter */
 #define REMOTE_SCALARS_INBUFS(sc)	(((sc) >> 16) & 0x0ff)
@@ -792,7 +793,7 @@ static void fastrpc_alloc_buf_report(struct fastrpc_user *fl, struct device *dev
 {
 	char sum[96], label[40];
 
-	if (!erhai_alloc_report || !fl || !fl->sctx)
+	if (!READ_ONCE(erhai_alloc_report) || !fl || !fl->sctx)
 		return;
 
 	fastrpc_dev_label(dev, label, sizeof(label));
@@ -812,7 +813,7 @@ static void fastrpc_alloc_map_report(struct fastrpc_user *fl, int fd,
 {
 	char sum[96], label[40];
 
-	if (!erhai_alloc_report || !fl || !fl->sctx)
+	if (!READ_ONCE(erhai_alloc_report) || !fl || !fl->sctx)
 		return;
 
 	fastrpc_dev_label(fl->sctx->dev, label, sizeof(label));
@@ -922,7 +923,7 @@ static void fastrpc_free_map(struct kref *ref)
 		dma_buf_put(map->buf);
 	}
 
-	{
+	if (READ_ONCE(erhai_alloc_report)) {
 		char tag[96];
 
 		/*
@@ -1021,9 +1022,11 @@ static void fastrpc_buf_free(struct fastrpc_buf *buf)
 	 * against the allocation that took it (the prefix is unchanged -- the
 	 * b75/b76 analysers parse "free-buf size 0x... ").
 	 */
-	snprintf(tag, sizeof(tag), "free-buf size 0x%llx dev %s from=%s",
-		 buf->size, dev_name(buf->dev), buf->atag ? buf->atag : "?");
-	fastrpc_iova_summary(buf->fl, tag);
+	if (READ_ONCE(erhai_alloc_report)) {
+		snprintf(tag, sizeof(tag), "free-buf size 0x%llx dev %s from=%s",
+			 buf->size, dev_name(buf->dev), buf->atag ? buf->atag : "?");
+		fastrpc_iova_summary(buf->fl, tag);
+	}
 	kfree(buf);
 }
 
