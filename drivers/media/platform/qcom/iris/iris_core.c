@@ -67,8 +67,12 @@ int iris_core_init(struct iris_core *core)
 		ret = 0;
 		goto exit;
 	} else if (core->state == IRIS_CORE_ERROR) {
-		ret = -EINVAL;
-		goto error;
+		/* An asynchronous init timeout or firmware error can leave
+		 * power, IRQ, and queues owned by the failed core. Do not
+		 * advertise DEINIT without actual teardown. The recovery
+		 * worker or removal path must release those resources. */
+		ret = -EIO;
+		goto exit;
 	}
 
 	core->state = IRIS_CORE_INIT;
