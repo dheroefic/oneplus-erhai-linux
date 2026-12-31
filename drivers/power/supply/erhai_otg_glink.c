@@ -446,6 +446,7 @@ struct erhai_otg {
 	u32 pd_set_opcode;
 	u32 pd_set_property;
 	int pd_set_result;
+	u32 pd_set_value;
 	struct completion pdo_ack;
 	spinlock_t pdo_reply_lock;
 	bool pdo_pending;
@@ -1291,7 +1292,8 @@ EXPORT_SYMBOL_GPL(erhai_otg_adsp_prop_set);
  * after uncertain ACK, refuse further upward transitions until reprobe.
  * A conservative 5V / <=500mA recovery remains permitted and must be
  * independently verified by VBUS/ICL readback. */
-int erhai_otg_fixed_pd_set(u32 opcode, u32 property, u32 value, bool recovery)
+static int erhai_otg_fixed_pd_xfer(u32 opcode, u32 property, u32 value,
+				   bool recovery, bool system_only, u32 *readback)
 {
 	struct erhai_otg *otg = READ_ONCE(erhai_otg_glink_dev);
 	struct erhai_otg_set_msg msg = {
@@ -1305,11 +1307,14 @@ int erhai_otg_fixed_pd_set(u32 opcode, u32 property, u32 value, bool recovery)
 	unsigned long flags, left = 0;
 	bool fixed = opcode == BC_BATTERY_PROPERTY_SET && property == 25;
 	bool icl = opcode == BC_USB_PROPERTY_SET && property == 5;
+	bool hold_get = opcode == BC_BATTERY_PROPERTY_GET &&
+			property == BATT_CHG_EN && readback;
 	int ret;
 
 	if (!otg)
 		return -ENODEV;
-	if ((!fixed && !icl) ||
+	if ((!fixed && !icl && !hold_get) ||
+	    (hold_get && (!system_only || recovery)) ||
 	    (fixed && value != 5000 && value != 9000) ||
 	    (icl && (!value || value > 3000000)) ||
 	    (recovery && ((fixed && value != 5000) || (icl && value > 500000))))
@@ -1320,7 +1325,12 @@ int erhai_otg_fixed_pd_set(u32 opcode, u32 property, u32 value, bool recovery)
 		ret = -ENODEV;
 		goto out_unlock;
 	}
-	if (!recovery && erhai_policy_effective(otg)) {
+	if (!recovery && !system_only && erhai_policy_effective(otg)) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+	if (system_only && (!READ_ONCE(manual_bypass_requested) ||
+	    !READ_ONCE(erhai_otg_cmd_inhibit) || READ_ONCE(thermal_inhibit))) {
 		ret = -EPERM;
 		goto out_unlock;
 	}
@@ -1334,6 +1344,7 @@ int erhai_otg_fixed_pd_set(u32 opcode, u32 property, u32 value, bool recovery)
 	otg->pd_set_opcode = opcode;
 	otg->pd_set_property = property;
 	otg->pd_set_result = -ETIMEDOUT;
+	otg->pd_set_value = U32_MAX;
 	otg->pd_set_pending = true;
 	spin_unlock_irqrestore(&otg->pd_set_reply_lock, flags);
 
@@ -1348,6 +1359,8 @@ int erhai_otg_fixed_pd_set(u32 opcode, u32 property, u32 value, bool recovery)
 		ret = ret ?: -ETIMEDOUT;
 	} else {
 		ret = otg->pd_set_result;
+		if (!ret && readback)
+			*readback = otg->pd_set_value;
 		if (ret)
 			otg->pd_set_poisoned = true;
 	}
@@ -1357,7 +1370,82 @@ out_unlock:
 	mutex_unlock(&otg->lock);
 	return ret;
 }
+int erhai_otg_fixed_pd_set(u32 opcode, u32 property, u32 value, bool recovery)
+{
+	return erhai_otg_fixed_pd_xfer(opcode, property, value, recovery, false, NULL);
+}
 EXPORT_SYMBOL_GPL(erhai_otg_fixed_pd_set);
+
+/* Manual hold is a distinct input policy, not a charge-enable exception.
+ * Do not use this for thermal/cap holds, invalid gauges or a low-SOC floor.
+ * Caller must own a stable PD sink and verify actual CP register bits.
+ */
+static bool erhai_manual_system_gate(bool requested, bool active, bool thermal,
+				     int max, int soc)
+{
+	return requested && active && !thermal && max >= 1 && max <= 99 &&
+	       soc >= 15 && soc < max;
+}
+
+bool erhai_otg_manual_hold_requested(void)
+{
+	return READ_ONCE(manual_bypass_requested) &&
+	       READ_ONCE(erhai_otg_cmd_inhibit);
+}
+EXPORT_SYMBOL_GPL(erhai_otg_manual_hold_requested);
+
+static int erhai_system_hold_check_locked(void)
+{
+	struct erhai_otg *otg = erhai_policy_dev;
+	u32 value = U32_MAX;
+	int soc, ret;
+
+	lockdep_assert_held(&erhai_policy_lock);
+	if (!otg || !READ_ONCE(otg->service_up))
+		return -ENODEV;
+	soc = erhai_otg_chglimit_soc(otg);
+	if (!erhai_manual_system_gate(READ_ONCE(manual_bypass_requested),
+				      READ_ONCE(erhai_otg_cmd_inhibit),
+				      READ_ONCE(thermal_inhibit),
+				      READ_ONCE(max_soc), soc))
+		return -EPERM;
+	/* Strict opcode/property/value response. A failed/unknown readback
+	 * must not authorize any elevated input, even when the vote is set.
+	 */
+	ret = erhai_otg_fixed_pd_xfer(BC_BATTERY_PROPERTY_GET, BATT_CHG_EN,
+				      0, false, true, &value);
+	if (ret)
+		return ret;
+	return value == 0 && !READ_ONCE(thermal_inhibit) ? 0 : -EPERM;
+}
+
+int erhai_otg_system_hold_check(void)
+{
+	int ret;
+
+	mutex_lock(&erhai_policy_lock);
+	ret = erhai_system_hold_check_locked();
+	mutex_unlock(&erhai_policy_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(erhai_otg_system_hold_check);
+
+int erhai_otg_fixed_pd_system_set(u32 opcode, u32 property, u32 value)
+{
+	int ret;
+
+	/* No BATT_CHG_EN, watchdog or direct-CP writes through this API. */
+	if (!((opcode == BC_BATTERY_PROPERTY_SET && property == 25 && value == 9000) ||
+	      (opcode == BC_USB_PROPERTY_SET && property == 5 && value && value <= 3000000)))
+		return -EINVAL;
+	mutex_lock(&erhai_policy_lock);
+	ret = erhai_system_hold_check_locked();
+	if (!ret)
+		ret = erhai_otg_fixed_pd_xfer(opcode, property, value, false, true, NULL);
+	mutex_unlock(&erhai_policy_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(erhai_otg_fixed_pd_system_set);
 
 /* Decode only the defined SPR PDO slots, never scan arbitrary trailing words.
  * The mandatory first PDO is fixed vSafe5V with a nonzero current.
@@ -1736,6 +1824,7 @@ static void erhai_otg_callback(const void *data, size_t len, void *priv)
 				const struct erhai_otg_resp_msg *r = data;
 
 				if (le32_to_cpu(r->property) == otg->pd_set_property) {
+					otg->pd_set_value = le32_to_cpu(r->value);
 					otg->pd_set_result = le32_to_cpu(r->ret_code) ?
 						-EREMOTEIO : 0;
 					otg->pd_set_pending = false;
