@@ -1137,6 +1137,27 @@ bool erhai_otg_charge_inhibited(void)
 }
 EXPORT_SYMBOL_GPL(erhai_otg_charge_inhibited);
 
+/* Reject a freshly observed SoC at/above the current user cap, even
+ * before the periodic limit worker updates its cached vote.
+ * 0/100 retains the existing disabled-limit meaning; protocol/thermal
+ * constraints are independent and remain in their respective drivers. */
+static bool erhai_policy_soc_inhibited(int max, int soc)
+{
+	return max < 0 || max > 100 || soc < 0 || soc > 100 ||
+	       (max > 0 && max < 100 && soc >= max);
+}
+
+bool erhai_otg_charge_inhibited_at_soc(int soc)
+{
+	struct erhai_otg *otg = READ_ONCE(erhai_otg_glink_dev);
+	int max = READ_ONCE(max_soc);
+
+	return erhai_policy_soc_inhibited(max, soc) ||
+	       erhai_policy_effective(otg) ||
+	       max != READ_ONCE(max_soc);
+}
+EXPORT_SYMBOL_GPL(erhai_otg_charge_inhibited_at_soc);
+
 int erhai_otg_adsp_prop_set(u32 opcode, u32 property, u32 value)
 {
 	if (!erhai_otg_glink_dev)
