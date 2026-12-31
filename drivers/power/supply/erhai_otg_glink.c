@@ -275,6 +275,20 @@ static const struct kernel_param_ops erhai_thermal_vote_ops = {
 module_param_cb(thermal_inhibit, &erhai_thermal_vote_ops, &thermal_inhibit, 0644);
 MODULE_PARM_DESC(thermal_inhibit, "Thermal safety hold; prohibit pack charging while true");
 static bool erhai_otg_cmd_inhibit;
+static bool manual_bypass_requested;
+static unsigned int charge_policy_version = 2;
+static int erhai_manual_bypass_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops erhai_manual_bypass_ops = {
+	.set = erhai_manual_bypass_set,
+	.get = param_get_bool,
+};
+module_param_cb(manual_bypass, &erhai_manual_bypass_ops,
+		&manual_bypass_requested, 0644);
+MODULE_PARM_DESC(manual_bypass, "Manual bypass request; kernel respects low-SOC floor and thermal/SoC votes");
+module_param_named(manual_bypass_active, erhai_otg_cmd_inhibit, bool, 0444);
+MODULE_PARM_DESC(manual_bypass_active, "Effective manual inhibit vote, not physical pack isolation");
+module_param(charge_policy_version, uint, 0444);
+MODULE_PARM_DESC(charge_policy_version, "Unified charge policy API version");
 
 static int max_soc = ERHAI_CHGLIM_DEFAULT_MAXSOC;
 static int erhai_max_soc_set(const char *val, const struct kernel_param *kp);
@@ -835,6 +849,64 @@ static int erhai_policy_apply(struct erhai_otg *otg)
 	return ret;
 }
 
+/* Keep low-SoC recovery in the kernel for every caller, including
+ * debugfs compatibility. This is only the manual vote; neither a
+ * release nor a floor override clears thermal or user-cap votes. */
+static bool erhai_manual_vote_next(bool requested, bool old, int soc)
+{
+	if (!requested)
+		return false;
+	if (soc < 0 || soc > 100)
+		return old;
+	if (soc <= 10)
+		return false;
+	if (soc >= 15)
+		return true;
+	return old;
+}
+
+static int erhai_manual_bypass_locked(struct erhai_otg *otg, bool requested)
+{
+	bool old_request, old_vote, next;
+	int soc = -ENODATA, ret;
+
+	lockdep_assert_held(&erhai_policy_lock);
+	if (!otg || !READ_ONCE(otg->service_up))
+		return -ENODEV;
+	old_request = READ_ONCE(manual_bypass_requested);
+	old_vote = READ_ONCE(erhai_otg_cmd_inhibit);
+	if (requested) {
+		soc = erhai_otg_chglimit_soc(otg);
+		if (soc < 0 || soc > 100)
+			return -ENODATA;
+	}
+	next = erhai_manual_vote_next(requested, old_vote, soc);
+	WRITE_ONCE(manual_bypass_requested, requested);
+	WRITE_ONCE(erhai_otg_cmd_inhibit, next);
+	ret = erhai_policy_apply(otg);
+	if (ret < 0 && !requested) {
+		/* Failed release must not remove a previous hold. */
+		WRITE_ONCE(manual_bypass_requested, old_request);
+		WRITE_ONCE(erhai_otg_cmd_inhibit, old_vote);
+	}
+	if (ret < 0)
+		mod_delayed_work(system_wq, &otg->chglim_work, 0);
+	return ret;
+}
+
+static int erhai_manual_bypass_set(const char *val, const struct kernel_param *kp)
+{
+	bool requested;
+	int ret = kstrtobool(val, &requested);
+
+	if (ret)
+		return ret;
+	mutex_lock(&erhai_policy_lock);
+	ret = erhai_manual_bypass_locked(erhai_policy_dev, requested);
+	mutex_unlock(&erhai_policy_lock);
+	return ret;
+}
+
 /*
  * Max-SoC charge limit. Holds the pack at the max_soc ceiling by suspending the
  * charge output above it (system keeps running from input) and resuming below
@@ -859,14 +931,19 @@ static void erhai_otg_chglim_work(struct work_struct *work)
 	struct erhai_otg *otg = container_of(to_delayed_work(work),
 					     struct erhai_otg, chglim_work);
 	int max, old, next, soc = -ENODATA, ret;
+	bool manual_old, manual_next, manual_requested;
 
 	mutex_lock(&erhai_policy_lock);
 	if (!otg->service_up)
 		goto out;
 	max = READ_ONCE(max_soc);
 	old = READ_ONCE(otg->chglim_state);
-	if (max > 0 && max < 100)
+	manual_requested = READ_ONCE(manual_bypass_requested);
+	manual_old = READ_ONCE(erhai_otg_cmd_inhibit);
+	if ((max > 0 && max < 100) || manual_requested)
 		soc = erhai_otg_chglimit_soc(otg);
+	manual_next = erhai_manual_vote_next(manual_requested, manual_old, soc);
+	WRITE_ONCE(erhai_otg_cmd_inhibit, manual_next);
 	/* Do not publish a sample evaluated against an old cap. */
 	if (max != READ_ONCE(max_soc))
 		goto out;
@@ -879,7 +956,7 @@ static void erhai_otg_chglim_work(struct work_struct *work)
 	 * If there was no hold, leave native charging to the ADSP; direct
 	 * pump and forced enable remain gated when a new cap is unknown. */
 	if (READ_ONCE(thermal_inhibit) || READ_ONCE(erhai_otg_cmd_inhibit) ||
-	    next == 1 || otg->policy_held ||
+	    next == 1 || otg->policy_held || manual_old != manual_next ||
 	    (next == 0 && old != 0 && (soc >= 0 || max == 0 || max == 100))) {
 		if ((max > 0 && max < 100) && (soc < 0 || soc > 100) &&
 		    !erhai_policy_effective(otg))
@@ -2166,19 +2243,11 @@ static ssize_t erhai_otg_cmd_write(struct file *file, const char __user *ubuf,
 	/* Publish manual vote before SET, so the shared gate sees the new vote.
 	 * On a failed release, preserve the previous inhibit. */
 	if (opcode == BC_BATTERY_PROPERTY_SET && property == BATT_CHG_EN) {
-		bool old;
-
 		if (value > 1)
 			return -EINVAL;
 		mutex_lock(&erhai_policy_lock);
-		old = READ_ONCE(erhai_otg_cmd_inhibit);
-		WRITE_ONCE(erhai_otg_cmd_inhibit, value == 0);
-		ret = erhai_policy_apply(otg);
-		if (ret < 0 && value)
-			WRITE_ONCE(erhai_otg_cmd_inhibit, old);
+		ret = erhai_manual_bypass_locked(otg, value == 0);
 		mutex_unlock(&erhai_policy_lock);
-		if (ret < 0)
-			mod_delayed_work(system_wq, &otg->chglim_work, 0);
 	} else {
 		ret = erhai_otg_set_op(otg, opcode, property, value);
 	}
