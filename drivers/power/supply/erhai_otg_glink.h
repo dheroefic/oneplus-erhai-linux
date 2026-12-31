@@ -37,6 +37,7 @@ int erhai_otg_adsp_usb_prop(u32 property);
 int erhai_otg_adsp_prop_get(u32 opcode, u32 property);
 int erhai_otg_adsp_prop_set(u32 opcode, u32 property, u32 value);
 bool erhai_otg_charge_inhibited(void);
+bool erhai_otg_charge_inhibited_at_soc(int soc);
 /*
  * Read the attached source's capabilities as the ADSP charger_pd holds them
  * (vendor PPS_OPCODE_READ_BUFFER): up to max raw USB PD source PDOs into pdo[].
@@ -56,6 +57,10 @@ static inline int erhai_otg_adsp_prop_get(u32 opcode, u32 property)
 static inline bool erhai_otg_charge_inhibited(void)
 {
 	return false;
+}
+static inline bool erhai_otg_charge_inhibited_at_soc(int soc)
+{
+	return true;
 }
 static inline int erhai_otg_adsp_prop_set(u32 opcode, u32 property, u32 value)
 {

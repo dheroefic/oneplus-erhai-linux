@@ -722,7 +722,8 @@ static bool pps_deployable(struct erhai_pps *p, bool *vooc_engaged)
 	}
 	if (pps_read_battery(p))
 		return false;
-	if (p->soc >= (int)pps_soc_stop)
+	if (erhai_otg_charge_inhibited_at_soc(p->soc) ||
+	    p->soc >= (int)pps_soc_stop)
 		return false;
 	if (p->vbat_mv < (int)pps_vbat_min_mv ||
 	    p->vbat_mv > (int)pps_vbat_max_mv)
@@ -1445,6 +1446,13 @@ static void pps_poll(struct erhai_pps *p)
 	}
 	case PPS_NEGOTIATE: {
 		int adapter_ma;
+		bool vooc;
+
+		/* Revalidate at the write boundary, not only in the prior ARMED poll. */
+		if (online != 1 || !pps_deployable(p, &vooc) || vooc) {
+			p->state = PPS_IDLE;
+			return;
+		}
 
 		/*
 		 * Entry sequence — ORDER IS LOAD-BEARING (live-validated 2026-09-24,
@@ -1581,6 +1589,11 @@ fail:
 			return;
 		}
 
+		/* The per-poll live user cap may be stricter than the cached vote. */
+		if (erhai_otg_charge_inhibited_at_soc(p->soc)) {
+			pps_exit(p, "user-policy-inhibit");
+			return;
+		}
 		/* safety exits first */
 		if (p->vbat_mv < (int)pps_vbat_min_mv) {
 			pps_exit(p, PPS_EXIT_REASON_VBAT_MIN);

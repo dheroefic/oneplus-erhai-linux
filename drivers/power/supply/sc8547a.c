@@ -2268,6 +2268,10 @@ static void sc8547_auto_identify_tick(struct sc8547a_device *sc)
 		return;
 	}
 
+	if (erhai_otg_charge_inhibited_at_soc(soc)) {
+		sc8547_auto_decline(sc, "user charge policy or invalid SoC");
+		return;
+	}
 	if (soc >= sc->max_soc) {
 		sc8547_auto_decline(sc, "SoC already at limit");
 		return;
@@ -2476,8 +2480,7 @@ static void sc8547_attach_work(struct work_struct *work)
 
 		gret = sc8547_read_gauge(sc, &gsoc, &gtemp, &gvbat);
 		/* No direct charging without a live pack safety reference. */
-		if (erhai_otg_charge_inhibited() || gret ||
-		    gsoc < 0 || gsoc > 100) {
+		if (gret || erhai_otg_charge_inhibited_at_soc(gsoc)) {
 			sc8547_slave_cp_enable(sc, false);
 			sc8547_set_chg_enable(sc, false);
 			sc->cp_enabled = false;
