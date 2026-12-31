@@ -1379,7 +1379,7 @@ static bool pps_pd9v_policy_ok(struct erhai_pps *p)
 	 * unknown/noisy samples; never continue a positive net charge.
 	 * The existing independent pump ownership/readbacks still apply.
 	 */
-	return p->temp_c >= 5 && p->temp_c < 40 && p->soc >= 15 &&
+	return p->temp_c >= 5 && p->temp_c < 42 && p->soc >= 15 &&
 	       p->ibat_ma <= 200 && erhai_otg_manual_hold_requested() &&
 	       !pps_verify_both_pumps_off() && !erhai_otg_system_hold_check();
 }
@@ -1817,14 +1817,16 @@ static void pps_poll(struct erhai_pps *p)
 		bool vooc;
 
 		if (online <= 0) {
-			p->plug_logged = false;
-			p->pd9v = 0;
-			p->post_pps_soc_stop = false;
-			p->post_pps_manual_stop = false;
-			p->pd9v_system_only = false;
-			p->pd9v_attempted_modes = 0;
-			if (!online && p->vbus_mv < 1000)
+			/* A transport failure is not a fresh charger session. */
+			if (!online && p->vbus_mv < 1000) {
+				p->plug_logged = false;
+				p->pd9v = 0;
+				p->post_pps_soc_stop = false;
+				p->post_pps_manual_stop = false;
+				p->pd9v_system_only = false;
+				p->pd9v_attempted_modes = 0;
 				p->pdo_diag_done = false;
+			}
 			return;
 		}
 		if (!p->plug_logged) {

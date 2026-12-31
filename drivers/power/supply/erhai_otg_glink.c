@@ -276,7 +276,7 @@ module_param_cb(thermal_inhibit, &erhai_thermal_vote_ops, &thermal_inhibit, 0644
 MODULE_PARM_DESC(thermal_inhibit, "Thermal safety hold; prohibit pack charging while true");
 static bool erhai_otg_cmd_inhibit;
 static bool manual_bypass_requested;
-static unsigned int charge_policy_version = 2;
+static unsigned int charge_policy_version = 3;
 static int erhai_manual_bypass_set(const char *val, const struct kernel_param *kp);
 static const struct kernel_param_ops erhai_manual_bypass_ops = {
 	.set = erhai_manual_bypass_set,
