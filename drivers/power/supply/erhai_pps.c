@@ -492,6 +492,8 @@ struct erhai_pps {
 	int			pd9v;
 	bool			pd9v_reserved;
 	bool			post_pps_soc_stop;
+	bool			post_pps_manual_stop;
+	bool			pd9v_system_only;
 	u64			pd9v_epoch;
 	unsigned long		pd9v_deadline;
 	unsigned int		pd9v_transition_ma;
@@ -896,6 +898,9 @@ static void pps_finish_exit(struct erhai_pps *p)
 	 * a previously PPS-classified source for fixed PD. */
 	p->post_pps_soc_stop = p->last_reason &&
 		!strcmp(p->last_reason, PPS_EXIT_REASON_SOC);
+	p->post_pps_manual_stop = p->last_reason &&
+		!strcmp(p->last_reason, "user-policy-inhibit") &&
+		erhai_otg_manual_hold_requested();
 	pps_diag_pdo_once(p);
 	pps_enter(p, PPS_IDLE, NULL);
 }
@@ -1345,24 +1350,45 @@ static bool pps_pd9v_owner_ok(struct erhai_pps *p)
 	       !a->check(p->pd9v_epoch);
 }
 
-/* Read a fresh gauge and fail closed on every hold. The SOC stop is a
- * fast-charge cutoff, not a second user charge limit. No system-only
- * elevated contract is authorized without proved independent isolation. */
+/* Fixed-PD system input and direct battery charging are distinct.
+ * Only the explicit manual vote qualifies; physical CP-off reservation,
+ * fresh hardware BATT_CHG_EN=0, SOC/temperature/voltage and a noncharging
+ * pack must all agree. Thermal or cap holds never authorize this path.
+ */
 static bool pps_pd9v_policy_ok(struct erhai_pps *p)
 {
 	int real = pps_usb_get(PPS_PROP_USB_REAL_TYPE);
 	int fct = pps_usb_get(PPS_PROP_USB_VOOC_FAST_CHG_TYPE);
+	bool manual = p->pd9v_system_only;
 
-	return READ_ONCE(pps_pd9v_enable) && READ_ONCE(pps_enable) &&
-	       pps_usb_get(0) == 1 && fct >= 0 && fct < (int)pps_vooc_min &&
-	       (real == PPS_USB_TYPE_PD ||
-	        (real == PPS_USB_TYPE_PD_PPS && p->post_pps_soc_stop)) &&
-	       !pps_sc_delivering() && !pps_sc_identifying() &&
-	       !pps_read_battery(p) &&
-	       !erhai_otg_charge_inhibited_at_soc(p->soc) &&
-	       p->temp_c >= pps_temp_min_c && p->temp_c <= pps_temp_max_c &&
-	       p->vbat_mv >= (int)pps_vbat_min_mv &&
-	       p->vbat_mv < (int)pps_vbat_max_mv;
+	if (!READ_ONCE(pps_pd9v_enable) || !READ_ONCE(pps_enable) ||
+	    pps_usb_get(0) != 1 || fct < 0 || fct >= (int)pps_vooc_min ||
+	    (real != PPS_USB_TYPE_PD &&
+	     !(real == PPS_USB_TYPE_PD_PPS &&
+	       (p->post_pps_soc_stop || (manual && p->post_pps_manual_stop)))) ||
+	    pps_sc_delivering() || pps_sc_identifying() ||
+	    pps_read_battery(p) ||
+	    p->temp_c < pps_temp_min_c || p->temp_c > pps_temp_max_c ||
+	    p->vbat_mv < (int)pps_vbat_min_mv || p->vbat_mv >= (int)pps_vbat_max_mv)
+		return false;
+	if (!manual)
+		return !erhai_otg_charge_inhibited_at_soc(p->soc);
+
+	/* Require fresh pack observations: conservative margin against
+	 * unknown/noisy samples; never continue a positive net charge.
+	 * The existing independent pump ownership/readbacks still apply.
+	 */
+	return p->temp_c >= 5 && p->temp_c < 40 && p->soc >= 15 &&
+	       p->ibat_ma <= 200 && erhai_otg_manual_hold_requested() &&
+	       !pps_verify_both_pumps_off() && !erhai_otg_system_hold_check();
+}
+
+static int pps_pd9v_input_set(struct erhai_pps *p, u32 opcode, u32 property,
+			      u32 value)
+{
+	if (p->pd9v_system_only)
+		return erhai_otg_fixed_pd_system_set(opcode, property, value);
+	return erhai_otg_fixed_pd_set(opcode, property, value, false);
 }
 
 static void pps_pd9v_restore(struct erhai_pps *p, const char *why)
@@ -1405,8 +1431,8 @@ static void pps_pd9v_restore_input(struct erhai_pps *p)
 	    !pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen)
 		return;
 
-	rc = erhai_otg_fixed_pd_set(PPS_USB_OP_SET,
-				   PPS_PROP_USB_INPUT_CURR_LIMIT, limit, false);
+	rc = pps_pd9v_input_set(p, PPS_USB_OP_SET,
+				 PPS_PROP_USB_INPUT_CURR_LIMIT, limit);
 	live = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
 	if (!rc && live > 0 && live <= limit) {
 		pr_info("erhai_pps: nominal 5 V restored prior input limit %d mA\n",
@@ -1434,6 +1460,8 @@ static void pps_pd9v_restore_poll(struct erhai_pps *p)
 		pps_pd9v_release(p);
 		p->pd9v = 0;
 		p->post_pps_soc_stop = false;
+		p->post_pps_manual_stop = false;
+		p->pd9v_system_only = false;
 		return;
 	}
 	if (!pps_pd_role_stable(p) || !pps_pd9v_owner_ok(p) ||
@@ -1567,8 +1595,8 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 				return;
 			}
 			/* Apply final ICL only AFTER voltage and protocol readback. */
-			rc = erhai_otg_fixed_pd_set(PPS_USB_OP_SET, PPS_PROP_USB_INPUT_CURR_LIMIT,
-						   p->pd9v_icl_ma * 1000, false);
+			rc = pps_pd9v_input_set(p, PPS_USB_OP_SET, PPS_PROP_USB_INPUT_CURR_LIMIT,
+						 p->pd9v_icl_ma * 1000);
 			icl = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
 			if (icl <= 0 || icl > p->pd9v_icl_ma * 1000 ||
 			    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
@@ -1585,8 +1613,13 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 		return;
 	}
 
+	/* Pick the mode once before reserving. A hold transition while
+	 * a contract is active is handled by policy failure and rollback.
+	 */
+	p->pd9v_system_only = erhai_otg_manual_hold_requested();
 	if (p->pd9v < 0 || !pps_pd_role_stable(p) || !pps_pd9v_policy_ok(p) ||
 	    pps_pd_sink_snapshot(&rdo, &stamp) ||
+	    (p->pd9v_system_only && ((rdo >> 28) & 0xf) != 1) ||
 	    time_before(jiffies, p->plug_since + msecs_to_jiffies(pps_identify_ms)) ||
 	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500 ||
 	    pps_charge_epoch(&epoch))
@@ -1616,8 +1649,8 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	p->pd9v_saved_icl = pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
 	p->pd9v_transition_ma = min3((unsigned int)five_ma,
 					p->pd9v_icl_ma, 500U);
-	rc = erhai_otg_fixed_pd_set(PPS_USB_OP_SET, PPS_PROP_USB_INPUT_CURR_LIMIT,
-				    p->pd9v_transition_ma * 1000, false);
+	rc = pps_pd9v_input_set(p, PPS_USB_OP_SET, PPS_PROP_USB_INPUT_CURR_LIMIT,
+				 p->pd9v_transition_ma * 1000);
 	icl = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
 	if (icl <= 0 || icl > p->pd9v_transition_ma * 1000 ||
 	    !pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen ||
@@ -1634,16 +1667,16 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	p->pd9v_last_stamp = 0;
 	/* On timeout, the voltage request may have reached firmware:
 	 * reserve first and take the verified rollback path. */
-	rc = erhai_otg_fixed_pd_set(PPS_BATT_OP_SET, PPS_PROP_BATT_SET_PDO,
-				    PPS_PD_FIXED_9V_MV, false);
+	rc = pps_pd9v_input_set(p, PPS_BATT_OP_SET, PPS_PROP_BATT_SET_PDO,
+				 PPS_PD_FIXED_9V_MV);
 	if (rc) {
 		pps_pd9v_restore(p, "9 V request failed");
 		return;
 	}
 	p->pd9v = PD9_WAIT_CONTRACT;
 	p->pd9v_deadline = jiffies + msecs_to_jiffies(PD9_VERIFY_MS);
-	pr_info("erhai_pps: fixed PD 9 V requested (PDO %d mA, user %u mA, selected %u mA)\n",
-		ma, p->pd9v_user_ma, p->pd9v_icl_ma);
+	pr_info("erhai_pps: fixed PD 9 V requested (PDO %d mA, user %u mA, selected %u mA, system-only %d)\n",
+		ma, p->pd9v_user_ma, p->pd9v_icl_ma, p->pd9v_system_only);
 }
 
 /* ---- the poll ---- */
@@ -1753,6 +1786,8 @@ static void pps_poll(struct erhai_pps *p)
 			pps_pd9v_release(p);
 			p->pd9v = 0;
 			p->post_pps_soc_stop = false;
+			p->post_pps_manual_stop = false;
+			p->pd9v_system_only = false;
 			p->pd_role_gen_valid = false;
 			p->plug_logged = false;
 		} else {
@@ -1771,6 +1806,8 @@ static void pps_poll(struct erhai_pps *p)
 			p->plug_logged = false;
 			p->pd9v = 0;
 			p->post_pps_soc_stop = false;
+			p->post_pps_manual_stop = false;
+			p->pd9v_system_only = false;
 			if (!online && p->vbus_mv < 1000)
 				p->pdo_diag_done = false;
 			return;
