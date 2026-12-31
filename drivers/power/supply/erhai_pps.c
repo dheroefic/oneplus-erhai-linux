@@ -494,6 +494,7 @@ struct erhai_pps {
 	bool			post_pps_soc_stop;
 	bool			post_pps_manual_stop;
 	bool			pd9v_system_only;
+	u8			pd9v_attempted_modes;
 	u64			pd9v_epoch;
 	unsigned long		pd9v_deadline;
 	unsigned int		pd9v_transition_ma;
@@ -1386,6 +1387,10 @@ static bool pps_pd9v_policy_ok(struct erhai_pps *p)
 static int pps_pd9v_input_set(struct erhai_pps *p, u32 opcode, u32 property,
 			      u32 value)
 {
+	if (p->pd9v_user_ma != READ_ONCE(pps_pd9v_icl_ma) ||
+	    (opcode == PPS_USB_OP_SET && property == PPS_PROP_USB_INPUT_CURR_LIMIT &&
+	     value > p->pd9v_user_ma * 1000))
+		return -EPERM;
 	if (p->pd9v_system_only)
 		return erhai_otg_fixed_pd_system_set(opcode, property, value);
 	return erhai_otg_fixed_pd_set(opcode, property, value, false);
@@ -1462,6 +1467,7 @@ static void pps_pd9v_restore_poll(struct erhai_pps *p)
 		p->post_pps_soc_stop = false;
 		p->post_pps_manual_stop = false;
 		p->pd9v_system_only = false;
+		p->pd9v_attempted_modes = 0;
 		return;
 	}
 	if (!pps_pd_role_stable(p) || !pps_pd9v_owner_ok(p) ||
@@ -1617,6 +1623,9 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	 * a contract is active is handled by policy failure and rollback.
 	 */
 	p->pd9v_system_only = erhai_otg_manual_hold_requested();
+	if (p->pd9v < 0 &&
+	    !(p->pd9v_attempted_modes & BIT(p->pd9v_system_only)))
+		p->pd9v = 0;
 	if (p->pd9v < 0 || !pps_pd_role_stable(p) || !pps_pd9v_policy_ok(p) ||
 	    pps_pd_sink_snapshot(&rdo, &stamp) ||
 	    (p->pd9v_system_only && ((rdo >> 28) & 0xf) != 1) ||
@@ -1630,6 +1639,7 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	p->pd9v_epoch = epoch;
 	p->pd_attempt_gen = p->pd_role_gen;
 	p->pd9v_reserved = true;
+	p->pd9v_attempted_modes |= BIT(p->pd9v_system_only);
 	p->pd9v_pdo_index = 0;
 	ma = pps_pd9v_pdo_caps(&five_ma, &p->pd9v_pdo_index);
 	p->pd9v_user_ma = READ_ONCE(pps_pd9v_icl_ma);
@@ -1751,6 +1761,9 @@ static bool pps_taper_reconnect(struct erhai_pps *p, int online)
 	p->session_epoch = epoch;
 	p->plug_logged = false;
 	p->pd9v = 0;
+	p->pd9v_attempted_modes = 0;
+	p->post_pps_manual_stop = false;
+	p->pd9v_system_only = false;
 	p->pdo_diag_done = false;
 	p->set_volt_mv = 0;
 	p->set_curr_ma = 0;
@@ -1788,6 +1801,7 @@ static void pps_poll(struct erhai_pps *p)
 			p->post_pps_soc_stop = false;
 			p->post_pps_manual_stop = false;
 			p->pd9v_system_only = false;
+			p->pd9v_attempted_modes = 0;
 			p->pd_role_gen_valid = false;
 			p->plug_logged = false;
 		} else {
@@ -1808,6 +1822,7 @@ static void pps_poll(struct erhai_pps *p)
 			p->post_pps_soc_stop = false;
 			p->post_pps_manual_stop = false;
 			p->pd9v_system_only = false;
+			p->pd9v_attempted_modes = 0;
 			if (!online && p->vbus_mv < 1000)
 				p->pdo_diag_done = false;
 			return;
