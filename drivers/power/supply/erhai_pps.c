@@ -497,6 +497,10 @@ struct erhai_pps {
 	unsigned int		pd9v_transition_ma;
 	unsigned int		pd9v_user_ma;
 	unsigned int		pd9v_restore_attempts;
+	bool			pd_role_gen_valid;
+	unsigned int		pd_role_gen;
+	unsigned int		pd_attempt_gen;
+	unsigned long		pd_role_since;
 	unsigned int		pd9v_safe_samples;
 	bool			pd9v_restore_ack;
 	bool			pdo_diag_done;
@@ -1245,11 +1249,36 @@ static int pps_pd9v_pdo_ma(void)
 #define PD9_LOCKED 4
 #define PD9_VERIFY_MS 6000
 #define PD9_RESTORE_ATTEMPTS 3
+#define PD9_ROLE_STABLE_MS 5000
 struct pps_fixed_pd_owner {
 	int (*acquire)(u64);
 	int (*check)(u64);
 	void (*release)(u64);
 };
+
+/* Reuse existing USB/UCSI session generation; no mux, host or DP write.
+ * A role change invalidates negotiation evidence. Require a stable
+ * generation before requesting OR restoring voltage. */
+extern unsigned int erhai_usb_session_generation(void);
+static bool pps_pd_role_stable(struct erhai_pps *p)
+{
+	static unsigned int (*generation)(void);
+	unsigned int gen;
+
+	if (!generation)
+		generation = (void *)symbol_get(erhai_usb_session_generation);
+	if (!generation)
+		return false;
+	gen = generation();
+	if (!p->pd_role_gen_valid || p->pd_role_gen != gen) {
+		p->pd_role_gen_valid = true;
+		p->pd_role_gen = gen;
+		p->pd_role_since = jiffies;
+		return false;
+	}
+	return time_after_eq(jiffies, p->pd_role_since +
+			     msecs_to_jiffies(PD9_ROLE_STABLE_MS));
+}
 
 static const struct pps_fixed_pd_owner *pps_fixed_pd_owner_get(void)
 {
@@ -1347,8 +1376,8 @@ static void pps_pd9v_restore_poll(struct erhai_pps *p)
 		p->post_pps_soc_stop = false;
 		return;
 	}
-	if (!pps_pd9v_owner_ok(p) || pps_usb_get(0) != 1 ||
-	    pps_read_vbus(p))
+	if (!pps_pd_role_stable(p) || !pps_pd9v_owner_ok(p) ||
+	    pps_usb_get(0) != 1 || pps_read_vbus(p))
 		return;
 	/* Even when the first sample is 5V, a timed-out 9V command may
 	 * arrive late. Send an explicit 5V restore first, then require
@@ -1403,7 +1432,9 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	if (p->pd9v == PD9_LOCKED)
 		return;
 	if (p->pd9v == PD9_WAIT_CONTRACT || p->pd9v == PD9_ACTIVE) {
-		if (!pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
+		if (!pps_pd_role_stable(p) ||
+		    p->pd_role_gen != p->pd_attempt_gen ||
+		    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
 		    p->pd9v_user_ma != READ_ONCE(pps_pd9v_icl_ma) ||
 		    pps_read_vbus(p)) {
 			pps_pd9v_restore(p, "policy/owner/readback changed");
@@ -1418,6 +1449,11 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 			return;
 		}
 		if (p->pd9v == PD9_WAIT_CONTRACT) {
+			if (!pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen ||
+			    !pps_pd9v_owner_ok(p)) {
+				pps_pd9v_restore(p, "role changed before final ICL");
+				return;
+			}
 			/* Apply final ICL only AFTER voltage and protocol readback. */
 			rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT,
 					 p->pd9v_icl_ma * 1000);
@@ -1434,7 +1470,7 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 		return;
 	}
 
-	if (p->pd9v < 0 || !pps_pd9v_policy_ok(p) ||
+	if (p->pd9v < 0 || !pps_pd_role_stable(p) || !pps_pd9v_policy_ok(p) ||
 	    time_before(jiffies, p->plug_since + msecs_to_jiffies(pps_identify_ms)) ||
 	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500 ||
 	    pps_charge_epoch(&epoch))
@@ -1443,10 +1479,12 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	if (!a || a->acquire(epoch))
 		return;
 	p->pd9v_epoch = epoch;
+	p->pd_attempt_gen = p->pd_role_gen;
 	p->pd9v_reserved = true;
 	ma = pps_pd9v_pdo_caps(&five_ma);
 	p->pd9v_user_ma = READ_ONCE(pps_pd9v_icl_ma);
 	if (ma <= 0 || five_ma <= 0 || !p->pd9v_user_ma ||
+	    !pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen ||
 	    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
 	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500) {
 		pps_pd9v_release(p);
@@ -1462,6 +1500,7 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 			 p->pd9v_transition_ma * 1000);
 	icl = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
 	if (icl <= 0 || icl > p->pd9v_transition_ma * 1000 ||
+	    !pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen ||
 	    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p)) {
 		pps_pd9v_restore(p, "transition ICL unconfirmed");
 		return;
@@ -1586,6 +1625,7 @@ static void pps_poll(struct erhai_pps *p)
 			pps_pd9v_release(p);
 			p->pd9v = 0;
 			p->post_pps_soc_stop = false;
+			p->pd_role_gen_valid = false;
 			p->plug_logged = false;
 		} else {
 			pps_pd9v_poll(p);
