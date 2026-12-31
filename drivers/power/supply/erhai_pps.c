@@ -495,6 +495,10 @@ struct erhai_pps {
 	u64			pd9v_epoch;
 	unsigned long		pd9v_deadline;
 	unsigned int		pd9v_transition_ma;
+	unsigned int		pd9v_pdo_index;
+	unsigned long		pd9v_request_stamp;
+	unsigned long		pd9v_last_stamp;
+	unsigned int		pd9v_confirm_samples;
 	unsigned int		pd9v_user_ma;
 	unsigned int		pd9v_restore_attempts;
 	bool			pd_role_gen_valid;
@@ -1201,7 +1205,7 @@ static int pps_cp_step(struct erhai_pps *p, bool stall_due, bool *input_proven)
 
 /* ---- fixed 9 V PD ---- */
 /* the source's 9 V fixed PDO current in mA, 0 = no such PDO, <0 = unknown */
-static int pps_pd9v_pdo_caps(int *five_ma)
+static int pps_pd9v_pdo_caps(int *five_ma, unsigned int *index)
 {
 	u32 pdo[PPS_PD_SRC_PDOS];
 	int i, n;
@@ -1230,15 +1234,18 @@ static int pps_pd9v_pdo_caps(int *five_ma)
 	for (i = 0; i < n; i++) {
 		/* fixed supply: type 31:30 = 0, 50 mV units in 19:10, 10 mA in 9:0 */
 		if ((pdo[i] >> 30) == 0 &&
-		    ((pdo[i] >> 10) & 0x3ff) * 50 == PPS_PD_FIXED_9V_MV)
+		    ((pdo[i] >> 10) & 0x3ff) * 50 == PPS_PD_FIXED_9V_MV) {
+			if (index)
+				*index = i + 1; /* RDO object position is one based */
 			return (pdo[i] & 0x3ff) * 10;
+		}
 	}
 	return 0;
 }
 
 static int pps_pd9v_pdo_ma(void)
 {
-	return pps_pd9v_pdo_caps(NULL);
+	return pps_pd9v_pdo_caps(NULL, NULL);
 }
 
 /* Fixed PD state is distinct from APDO/CP state. No GLINK wait while a
@@ -1247,7 +1254,8 @@ static int pps_pd9v_pdo_ma(void)
 #define PD9_ACTIVE 2
 #define PD9_RESTORE 3
 #define PD9_LOCKED 4
-#define PD9_VERIFY_MS 6000
+#define PD9_VERIFY_MS 15000
+#define PD9_RESTORE_VERIFY_MS 6000
 #define PD9_RESTORE_ATTEMPTS 3
 #define PD9_ROLE_STABLE_MS 5000
 struct pps_fixed_pd_owner {
@@ -1416,16 +1424,51 @@ static void pps_pd9v_restore_poll(struct erhai_pps *p)
 						PPS_PD_FIXED_5V_MV, true);
 	}
 	p->pd9v_restore_ack = !rc;
-	p->pd9v_deadline = jiffies + msecs_to_jiffies(PD9_VERIFY_MS);
+	p->pd9v_deadline = jiffies + msecs_to_jiffies(PD9_RESTORE_VERIFY_MS);
 	if (rc)
 		pr_warn("erhai_pps: fixed PD restore request rc=%d\n", rc);
+}
+
+extern int erhai_ucsi_pd_sink_snapshot(u32 *rdo, unsigned long *stamp);
+
+static int pps_pd_sink_snapshot(u32 *rdo, unsigned long *stamp)
+{
+	int (*read)(u32 *, unsigned long *);
+	int ret;
+
+	read = symbol_get(erhai_ucsi_pd_sink_snapshot);
+	if (!read)
+		return -ENODEV;
+	ret = read(rdo, stamp);
+	symbol_put(erhai_ucsi_pd_sink_snapshot);
+	return ret;
+}
+
+/* RDO object position must identify the fixed PDO discovered in this
+ * session. An APDO at a similar voltage is not proof of fixed PD. */
+static bool pps_pd9v_confirm(struct erhai_pps *p, u32 rdo, unsigned long stamp)
+{
+	if (((rdo >> 28) & 0xf) != p->pd9v_pdo_index ||
+	    !time_after(stamp, p->pd9v_request_stamp) ||
+	    p->vbus_mv < 8500 || p->vbus_mv > 9500) {
+		p->pd9v_confirm_samples = 0;
+		p->pd9v_last_stamp = 0;
+		return false;
+	}
+	if (stamp != p->pd9v_last_stamp) {
+		p->pd9v_last_stamp = stamp;
+		p->pd9v_confirm_samples++;
+	}
+	return p->pd9v_confirm_samples >= 2;
 }
 
 static void pps_pd9v_poll(struct erhai_pps *p)
 {
 	const struct pps_fixed_pd_owner *a;
-	int five_ma = 0, ma, rc, icl;
+	int five_ma = 0, ma, rc, icl, contract_rc;
 	u64 epoch;
+	u32 rdo = 0;
+	unsigned long stamp = 0;
 
 	/* Always service an in-progress transition even if module parameters
 	 * changed or PPS would now be deployable. Never overlap contracts. */
@@ -1444,11 +1487,21 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 			pps_pd9v_restore(p, "policy/owner/readback changed");
 			return;
 		}
-		if (p->vbus_mv < 8500 || p->vbus_mv > 9500 ||
-		    pps_usb_get(PPS_PROP_USB_REAL_TYPE) != PPS_USB_TYPE_PD) {
+		contract_rc = pps_pd_sink_snapshot(&rdo, &stamp);
+		/* The ADSP source class can remain PD_PPS after a fixed PDO
+		 * request. Validate actual RDO plus measured VBUS instead. */
+		if (contract_rc || !pps_pd9v_confirm(p, rdo, stamp)) {
+			if (contract_rc) {
+				p->pd9v_confirm_samples = 0;
+				p->pd9v_last_stamp = 0;
+			}
 			if (p->pd9v == PD9_WAIT_CONTRACT && p->vbus_mv <= 9500 &&
 			    time_before(jiffies, p->pd9v_deadline))
 				return;
+			pr_warn("erhai_pps: fixed PD unconfirmed: VBUS=%d mV real_type=%d UCSI=%d rdo=%08x expected_pos=%u samples=%u\n",
+				p->vbus_mv, pps_usb_get(PPS_PROP_USB_REAL_TYPE),
+				contract_rc, rdo, p->pd9v_pdo_index,
+				p->pd9v_confirm_samples);
 			pps_pd9v_restore(p, "fixed 9 V unconfirmed");
 			return;
 		}
@@ -1475,6 +1528,7 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	}
 
 	if (p->pd9v < 0 || !pps_pd_role_stable(p) || !pps_pd9v_policy_ok(p) ||
+	    pps_pd_sink_snapshot(&rdo, &stamp) ||
 	    time_before(jiffies, p->plug_since + msecs_to_jiffies(pps_identify_ms)) ||
 	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500 ||
 	    pps_charge_epoch(&epoch))
@@ -1485,9 +1539,11 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	p->pd9v_epoch = epoch;
 	p->pd_attempt_gen = p->pd_role_gen;
 	p->pd9v_reserved = true;
-	ma = pps_pd9v_pdo_caps(&five_ma);
+	p->pd9v_pdo_index = 0;
+	ma = pps_pd9v_pdo_caps(&five_ma, &p->pd9v_pdo_index);
 	p->pd9v_user_ma = READ_ONCE(pps_pd9v_icl_ma);
-	if (ma <= 0 || five_ma <= 0 || !p->pd9v_user_ma ||
+	if (ma <= 0 || five_ma <= 0 || !p->pd9v_user_ma || !p->pd9v_pdo_index ||
+	    pps_pd_sink_snapshot(&rdo, &stamp) ||
 	    !pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen ||
 	    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p) ||
 	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500) {
@@ -1509,6 +1565,13 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 		pps_pd9v_restore(p, "transition ICL unconfirmed");
 		return;
 	}
+	if (pps_pd_sink_snapshot(&rdo, &stamp)) {
+		pps_pd9v_restore(p, "sink role no longer confirmed");
+		return;
+	}
+	p->pd9v_request_stamp = jiffies;
+	p->pd9v_confirm_samples = 0;
+	p->pd9v_last_stamp = 0;
 	/* On timeout, the voltage request may have reached firmware:
 	 * reserve first and take the verified rollback path. */
 	rc = erhai_otg_fixed_pd_set(PPS_BATT_OP_SET, PPS_PROP_BATT_SET_PDO,
