@@ -490,6 +490,8 @@ struct erhai_pps {
 	/* fixed 9 V PD: 0 not tried, 1 at 9 V, -1 done for this plug (5 V) */
 	int			pd9v;
 	bool			pdo_diag_done;
+	bool			session_epoch_valid;
+	u64			session_epoch;
 	unsigned int		pd9v_icl_ma;
 
 	/* what we last commanded / observed */
@@ -1278,6 +1280,75 @@ static bool pps_pack_stalled(struct erhai_pps *p, bool lifting, bool input_prove
 	return false;
 }
 
+static int pps_charge_epoch(u64 *epoch)
+{
+	static int (*fn)(u64 *);
+
+	if (!fn)
+		fn = (void *)symbol_get(sc8547a_get_charge_epoch);
+	return fn ? fn(epoch) : -ENODEV;
+}
+
+/* Pure guard: recovery is only for the observed stale TAPER case, never
+ * a same-attachment voltage/CV dip or an unproven CP/buck state. */
+static bool pps_taper_reconnect_eligible(struct erhai_pps *p, int online,
+					 u64 epoch)
+{
+	return p->state == PPS_TAPER && p->session_epoch_valid &&
+	       epoch != p->session_epoch && online == 1 &&
+	       p->vbus_mv >= 4500 && p->vbus_mv <= 5500 &&
+	       !p->buck_off && !p->cp_lift_since &&
+	       !p->slave_since;
+}
+
+static bool pps_taper_reconnect(struct erhai_pps *p, int online)
+{
+	int (*both_off)(void);
+	u64 epoch, after;
+	int ret;
+
+	if (pps_charge_epoch(&epoch))
+		return false;
+	if (p->state == PPS_IDLE) {
+		p->session_epoch = epoch;
+		p->session_epoch_valid = true;
+		return false;
+	}
+	if (!pps_taper_reconnect_eligible(p, online, epoch) ||
+	    pps_cp_is_engaged() || pps_sc_delivering() || pps_sc_identifying())
+		return false;
+	both_off = symbol_get(sc8547a_pps_both_off);
+	if (!both_off)
+		return false;
+	ret = both_off();
+	symbol_put(sc8547a_pps_both_off);
+	if (ret || pps_charge_epoch(&after) || after != epoch)
+		return false;
+
+	/* Do not replay the old session's charging commands onto the new
+	 * adapter. Both CPs are observed off, buck wasn't suspended and VBUS
+	 * is nominal 5 V. Retire only stale PPS bookkeeping; the next IDLE
+	 * tick runs ordinary adapter detection, debounce and every guard. */
+	if (p->adc_held) {
+		pps_sc_adc_hold(false);
+		p->adc_held = false;
+	}
+	p->session_epoch = epoch;
+	p->plug_logged = false;
+	p->pd9v = 0;
+	p->pdo_diag_done = false;
+	p->set_volt_mv = 0;
+	p->set_curr_ma = 0;
+	p->target_curr_ma = 0;
+	p->stall_count = 0;
+	p->charg_ticks = 0;
+	p->cp_lift_since = 0;
+	p->slave_since = 0;
+	p->exits++;
+	pps_enter(p, PPS_IDLE, "confirmed charger reconnect");
+	return true;
+}
+
 static void pps_poll(struct erhai_pps *p)
 {
 	int online, rc;
@@ -1292,6 +1363,8 @@ static void pps_poll(struct erhai_pps *p)
 	online = pps_usb_get(0);	/* USB_ONLINE */
 	if (pps_read_vbus(p) < 0)
 		online = -EINVAL;	/* ADSP not up yet -> treat as offline */
+	if (pps_taper_reconnect(p, online))
+		return;
 
 	switch (p->state) {
 	case PPS_IDLE: {

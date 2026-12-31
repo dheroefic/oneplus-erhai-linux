@@ -56,5 +56,6 @@ bool sc8547a_pps_slave_state(int *ibus_ma);
 /* Raw master REG_06 / REG_07 for the erhai_pps trace (read-only). */
 int sc8547a_pps_regs(u8 *r06, u8 *r07);
 int sc8547a_pps_both_off(void);
+int sc8547a_get_charge_epoch(u64 *epoch);
 
 #endif /* _SC8547A_H_ */
