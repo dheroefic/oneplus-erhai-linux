@@ -1626,12 +1626,12 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	if (p->pd9v < 0 &&
 	    !(p->pd9v_attempted_modes & BIT(p->pd9v_system_only)))
 		p->pd9v = 0;
-	if (p->pd9v < 0 || !pps_pd_role_stable(p) || !pps_pd9v_policy_ok(p) ||
+	if (p->pd9v < 0 || !pps_pd_role_stable(p) ||
 	    pps_pd_sink_snapshot(&rdo, &stamp) ||
 	    (p->pd9v_system_only && ((rdo >> 28) & 0xf) != 1) ||
 	    time_before(jiffies, p->plug_since + msecs_to_jiffies(pps_identify_ms)) ||
 	    pps_read_vbus(p) || p->vbus_mv < 4500 || p->vbus_mv > 5500 ||
-	    pps_charge_epoch(&epoch))
+	    pps_charge_epoch(&epoch) || !pps_pd9v_policy_ok(p))
 		return;
 	a = pps_fixed_pd_owner_get();
 	if (!a || a->acquire(epoch))

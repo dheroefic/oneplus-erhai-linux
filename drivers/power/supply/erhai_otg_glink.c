@@ -1407,7 +1407,9 @@ static int erhai_system_hold_check_locked(void)
 	if (!erhai_manual_system_gate(READ_ONCE(manual_bypass_requested),
 				      READ_ONCE(erhai_otg_cmd_inhibit),
 				      READ_ONCE(thermal_inhibit),
-				      READ_ONCE(max_soc), soc))
+				      READ_ONCE(max_soc), soc) ||
+	    READ_ONCE(otg->chglim_state) != 0 ||
+	    READ_ONCE(otg->chglim_last_max) != READ_ONCE(max_soc))
 		return -EPERM;
 	/* Strict opcode/property/value response. A failed/unknown readback
 	 * must not authorize any elevated input, even when the vote is set.
