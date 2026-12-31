@@ -27,6 +27,7 @@
 
 #define pr_fmt(fmt) "sc8547a: " fmt
 
+#include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -456,6 +457,7 @@ struct sc8547a_device {
 	int			last_vbat;
 	struct delayed_work	attach_work;	/* post-attach crossbar/arm poller */
 	bool			vbus_was_present;/* attach/detach edge tracking (debounced) */
+	bool			adsp_confirmed_detach;
 	unsigned long		vbus_absent_since;/* jiffies of first absent poll, 0 = present */
 	bool			auto_armed;	/* crossbar+PHY armed for this plug */
 	unsigned long		arm_at;		/* jiffies: settle deadline post-attach */
@@ -511,6 +513,20 @@ struct sc8547a_device {
 static struct sc8547a_device *sc8547_slave_dev;
 /* master instance (the VOOC ladder / CP owner), for out-of-tree state queries */
 static struct sc8547a_device *sc8547_master_dev;
+/* Monotonic identity of the charging session. Only the debounced attach
+ * worker publishes a fresh epoch after explicit ADSP-offline -> online.
+ * An ADC-only fallback, a voltage dip, or missing telemetry is not proof. */
+static atomic64_t sc8547_session_epoch = ATOMIC64_INIT(0);
+int sc8547a_get_charge_epoch(u64 *epoch)
+{
+	if (!READ_ONCE(sc8547_master_dev))
+		return -ENODEV;
+	if (!epoch)
+		return -EINVAL;
+	*epoch = atomic64_read(&sc8547_session_epoch);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(sc8547a_get_charge_epoch);
 
 /*
  * Exported for the PPS host engine (erhai_pps): is the serial VOOC ladder
@@ -2325,7 +2341,7 @@ static void sc8547_attach_work(struct work_struct *work)
 {
 	struct sc8547a_device *sc =
 		container_of(work, struct sc8547a_device, attach_work.work);
-	int vbus;
+	int vbus, adsp_online;
 	bool present;
 
 	if (!sc->vooc_started)
@@ -2345,14 +2361,11 @@ static void sc8547_attach_work(struct work_struct *work)
 	 * Fall back to the SC8547 VBUS ADC while the ADSP is not yet reachable
 	 * (early boot / firmware absent).
 	 */
-	{
-		int adsp_online = erhai_otg_adsp_usb_prop(0);	/* USB_ONLINE */
-
-		if (adsp_online >= 0)
-			present = adsp_online > 0;
-		else
-			present = vbus > SC8547_VBUS_PRESENT_MV;
-	}
+	adsp_online = erhai_otg_adsp_usb_prop(0);	/* USB_ONLINE */
+	if (adsp_online >= 0)
+		present = adsp_online > 0;
+	else
+		present = vbus > SC8547_VBUS_PRESENT_MV;
 
 	if (!present) {
 		/*
@@ -2414,8 +2427,13 @@ static void sc8547_attach_work(struct work_struct *work)
 			dev_info(sc->dev,
 				 "auto fast-charge: attach, identifying adapter\n");
 		}
+		if (sc->adsp_confirmed_detach && adsp_online > 0 &&
+		    sc == READ_ONCE(sc8547_master_dev))
+			atomic64_inc(&sc8547_session_epoch);
+		sc->adsp_confirmed_detach = false;
 		dev_info(sc->dev, "charger attach (vbus %d mV), settling\n", vbus);
 	} else if (!present && sc->vbus_was_present) {
+		sc->adsp_confirmed_detach = adsp_online == 0;
 		/* detach edge: restore USB route, disarm the PHY */
 		sc8547_reset_voocphy(sc);	/* also drops REG_07 (CP off) */
 		wcd939x_usbss_dpdm_switch_fast_charge(false);
@@ -2671,6 +2689,7 @@ static void sc8547_vooc_start(struct sc8547a_device *sc)
 {
 	sc8547_vooc_reset_state(sc);
 	sc->vbus_was_present = false;
+	sc->adsp_confirmed_detach = false;
 	sc->vbus_absent_since = 0;
 	sc->auto_armed = false;
 	sc->auto_state = SC_AUTO_OFF;
