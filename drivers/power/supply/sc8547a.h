@@ -57,5 +57,8 @@ bool sc8547a_pps_slave_state(int *ibus_ma);
 int sc8547a_pps_regs(u8 *r06, u8 *r07);
 int sc8547a_pps_both_off(void);
 int sc8547a_get_charge_epoch(u64 *epoch);
+int sc8547a_fixed_pd_acquire(u64 epoch);
+int sc8547a_fixed_pd_check(u64 epoch);
+void sc8547a_fixed_pd_release(u64 epoch);
 
 #endif /* _SC8547A_H_ */
