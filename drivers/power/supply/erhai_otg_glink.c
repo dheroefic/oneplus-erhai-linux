@@ -129,7 +129,7 @@
 
 /* Charge-limit (max-SoC) policy. */
 #define ERHAI_CHGLIM_DEFAULT_MAXSOC	80
-#define ERHAI_CHGLIM_HYST		3	/* resume this many %% below the cap */
+#define ERHAI_CHGLIM_HYST_DEFAULT	2	/* resume two percentage points below cap */
 #define ERHAI_CHGLIM_POLL_MS		10000
 
 /*
@@ -241,7 +241,7 @@ MODULE_PARM_DESC(erhai_detach_disarm_enable,
 /*
  * Max-SoC charge limit. When 1..99, charging is inhibited at/above this SoC
  * (battery held, system runs from input) and resumed once SoC falls
- * ERHAI_CHGLIM_HYST below it. 0 or 100 disables the limit (charge to full).
+ * charge_resume_delta below it. 0 or 100 disables the limit (charge to full).
  * Uses the reliable bq27z561 AP-I2C gauge.
  *
  * The inhibit mechanism is the ADSP battery-psy "charging enable"
@@ -257,6 +257,16 @@ static bool thermal_inhibit;
 static DEFINE_MUTEX(erhai_policy_lock);
 struct erhai_otg;
 static struct erhai_otg *erhai_policy_dev;
+static int charge_resume_delta = ERHAI_CHGLIM_HYST_DEFAULT;
+static int erhai_resume_delta_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops erhai_resume_delta_ops = {
+	.set = erhai_resume_delta_set,
+	.get = param_get_int,
+};
+module_param_cb(charge_resume_delta, &erhai_resume_delta_ops,
+		&charge_resume_delta, 0644);
+MODULE_PARM_DESC(charge_resume_delta,
+		 "resume charging this many percentage points below max_soc (1-5, default 2)");
 static int erhai_thermal_vote_set(const char *val, const struct kernel_param *kp);
 static const struct kernel_param_ops erhai_thermal_vote_ops = {
 	.set = erhai_thermal_vote_set,
@@ -457,6 +467,27 @@ static int erhai_max_soc_set(const char *val, const struct kernel_param *kp)
 	if (READ_ONCE(max_soc) != max) {
 		WRITE_ONCE(max_soc, max);
 		if (erhai_policy_dev) {
+			WRITE_ONCE(erhai_policy_dev->chglim_last_max, -1);
+			mod_delayed_work(system_wq, &erhai_policy_dev->chglim_work, 0);
+		}
+	}
+	mutex_unlock(&erhai_policy_lock);
+	return 0;
+}
+
+static int erhai_resume_delta_set(const char *val, const struct kernel_param *kp)
+{
+	int delta, ret = kstrtoint(val, 0, &delta);
+
+	if (ret)
+		return ret;
+	if (delta < 1 || delta > 5)
+		return -EINVAL;
+	mutex_lock(&erhai_policy_lock);
+	if (READ_ONCE(charge_resume_delta) != delta) {
+		WRITE_ONCE(charge_resume_delta, delta);
+		if (erhai_policy_dev) {
+			/* Hold any cached decision until fresh gauge reconciliation. */
 			WRITE_ONCE(erhai_policy_dev->chglim_last_max, -1);
 			mod_delayed_work(system_wq, &erhai_policy_dev->chglim_work, 0);
 		}
@@ -801,15 +832,15 @@ static int erhai_policy_apply(struct erhai_otg *otg)
  * the recharge point. Re-asserts the suspend every poll while above the cap: the
  * ADSP may clear it on its own charge events.
  */
-static int erhai_policy_limit_next(int old, int max, int soc)
+static int erhai_policy_limit_next(int old, int max, int soc, int delta)
 {
 	if (max < 1 || max >= 100)
 		return 0;
-	if (soc < 0 || soc > 100)
+	if (soc < 0 || soc > 100 || delta < 1 || delta > 5)
 		return old;
 	if (soc >= max)
 		return 1;
-	if (soc <= max - ERHAI_CHGLIM_HYST || old < 0)
+	if (soc <= (max > delta ? max - delta : 0) || old < 0)
 		return 0;
 	return old;
 }
@@ -830,7 +861,7 @@ static void erhai_otg_chglim_work(struct work_struct *work)
 	/* Do not publish a sample evaluated against an old cap. */
 	if (max != READ_ONCE(max_soc))
 		goto out;
-	next = erhai_policy_limit_next(old, max, soc);
+	next = erhai_policy_limit_next(old, max, soc, READ_ONCE(charge_resume_delta));
 	if (!(max > 0 && max < 100) || (soc >= 0 && soc <= 100)) {
 		WRITE_ONCE(otg->chglim_state, next);
 		WRITE_ONCE(otg->chglim_last_max, max);
