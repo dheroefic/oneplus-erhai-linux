@@ -240,6 +240,12 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 
 	mutex_lock(&inst->lock);
 
+	/* The failed session may already have released its HFI packet.
+	 * Do not send firmware STREAM_OFF; preserve the local tree's
+	 * existing buffer completion below. */
+	if (inst->state == IRIS_INST_ERROR)
+		goto exit;
+
 	if (!V4L2_TYPE_IS_OUTPUT(q->type) &&
 	    !V4L2_TYPE_IS_CAPTURE(q->type))
 		goto exit;
