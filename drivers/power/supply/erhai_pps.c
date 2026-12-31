@@ -1366,7 +1366,7 @@ static void pps_pd9v_restore(struct erhai_pps *p, const char *why)
 
 static void pps_pd9v_restore_poll(struct erhai_pps *p)
 {
-	int rc;
+	int rc, current_icl;
 
 	/* Physical absence or a new epoch retires the prior owner's
 	 * software state without sending commands to a different source. */
@@ -1403,13 +1403,17 @@ static void pps_pd9v_restore_poll(struct erhai_pps *p)
 		return;
 	}
 	p->pd9v_restore_attempts++;
-	rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT,
-			 p->pd9v_transition_ma * 1000);
+	current_icl = pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
+	rc = 0;
+	if (current_icl > p->pd9v_transition_ma * 1000)
+		rc = erhai_otg_fixed_pd_set(PPS_USB_OP_SET, PPS_PROP_USB_INPUT_CURR_LIMIT,
+					 p->pd9v_transition_ma * 1000, true);
 	if (!rc) {
 		if (!pps_pd9v_owner_ok(p))
 			rc = -ESTALE;
 		else
-			rc = pps_batt_set(PPS_PROP_BATT_SET_PDO, PPS_PD_FIXED_5V_MV);
+			rc = erhai_otg_fixed_pd_set(PPS_BATT_OP_SET, PPS_PROP_BATT_SET_PDO,
+						PPS_PD_FIXED_5V_MV, true);
 	}
 	p->pd9v_restore_ack = !rc;
 	p->pd9v_deadline = jiffies + msecs_to_jiffies(PD9_VERIFY_MS);
@@ -1455,8 +1459,8 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 				return;
 			}
 			/* Apply final ICL only AFTER voltage and protocol readback. */
-			rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT,
-					 p->pd9v_icl_ma * 1000);
+			rc = erhai_otg_fixed_pd_set(PPS_USB_OP_SET, PPS_PROP_USB_INPUT_CURR_LIMIT,
+						   p->pd9v_icl_ma * 1000, false);
 			icl = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
 			if (icl <= 0 || icl > p->pd9v_icl_ma * 1000 ||
 			    !pps_pd9v_owner_ok(p) || !pps_pd9v_policy_ok(p)) {
@@ -1495,9 +1499,9 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	/* Never request above standard 3A fixed-PD, source PDO, or user cap. */
 	p->pd9v_icl_ma = min3((unsigned int)ma, p->pd9v_user_ma, 3000U);
 	p->pd9v_transition_ma = min3((unsigned int)five_ma,
-					p->pd9v_icl_ma, 2000U);
-	rc = pps_usb_set(PPS_PROP_USB_INPUT_CURR_LIMIT,
-			 p->pd9v_transition_ma * 1000);
+					p->pd9v_icl_ma, 500U);
+	rc = erhai_otg_fixed_pd_set(PPS_USB_OP_SET, PPS_PROP_USB_INPUT_CURR_LIMIT,
+				    p->pd9v_transition_ma * 1000, false);
 	icl = rc ? rc : pps_usb_get(PPS_PROP_USB_INPUT_CURR_LIMIT);
 	if (icl <= 0 || icl > p->pd9v_transition_ma * 1000 ||
 	    !pps_pd_role_stable(p) || p->pd_role_gen != p->pd_attempt_gen ||
@@ -1507,7 +1511,8 @@ static void pps_pd9v_poll(struct erhai_pps *p)
 	}
 	/* On timeout, the voltage request may have reached firmware:
 	 * reserve first and take the verified rollback path. */
-	rc = pps_batt_set(PPS_PROP_BATT_SET_PDO, PPS_PD_FIXED_9V_MV);
+	rc = erhai_otg_fixed_pd_set(PPS_BATT_OP_SET, PPS_PROP_BATT_SET_PDO,
+				    PPS_PD_FIXED_9V_MV, false);
 	if (rc) {
 		pps_pd9v_restore(p, "9 V request failed");
 		return;

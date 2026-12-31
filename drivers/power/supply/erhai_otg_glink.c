@@ -423,6 +423,15 @@ struct erhai_otg {
 	u32 resp_property;
 	u32 resp_value;
 	/* The optional PDO reply must never complete a property SET/GET. */
+	/* Scoped verification for fixed-PD property writes. Do not allow
+	 * unrelated, short or late responses to acknowledge a transition. */
+	struct completion pd_set_ack;
+	spinlock_t pd_set_reply_lock;
+	bool pd_set_pending;
+	bool pd_set_poisoned;
+	u32 pd_set_opcode;
+	u32 pd_set_property;
+	int pd_set_result;
 	struct completion pdo_ack;
 	spinlock_t pdo_reply_lock;
 	bool pdo_pending;
@@ -1200,6 +1209,79 @@ int erhai_otg_adsp_prop_set(u32 opcode, u32 property, u32 value)
 }
 EXPORT_SYMBOL_GPL(erhai_otg_adsp_prop_set);
 
+/* Strict, narrow API for the fixed-PD transition only. The vendor and
+ * yzddmr6 return {hdr, property, value, result}. No transaction ID:
+ * after uncertain ACK, refuse further upward transitions until reprobe.
+ * A conservative 5V / <=500mA recovery remains permitted and must be
+ * independently verified by VBUS/ICL readback. */
+int erhai_otg_fixed_pd_set(u32 opcode, u32 property, u32 value, bool recovery)
+{
+	struct erhai_otg *otg = READ_ONCE(erhai_otg_glink_dev);
+	struct erhai_otg_set_msg msg = {
+		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
+		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
+		.hdr.opcode = cpu_to_le32(opcode),
+		.battery = cpu_to_le32(0),
+		.property = cpu_to_le32(property),
+		.value = cpu_to_le32(value),
+	};
+	unsigned long flags, left = 0;
+	bool fixed = opcode == BC_BATTERY_PROPERTY_SET && property == 25;
+	bool icl = opcode == BC_USB_PROPERTY_SET && property == 5;
+	int ret;
+
+	if (!otg)
+		return -ENODEV;
+	if ((!fixed && !icl) ||
+	    (fixed && value != 5000 && value != 9000) ||
+	    (icl && (!value || value > 3000000)) ||
+	    (recovery && ((fixed && value != 5000) || (icl && value > 500000))))
+		return -EINVAL;
+
+	mutex_lock(&otg->lock);
+	if (!READ_ONCE(otg->service_up)) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (!recovery && erhai_policy_effective(otg)) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+	spin_lock_irqsave(&otg->pd_set_reply_lock, flags);
+	if (otg->pd_set_poisoned && !recovery) {
+		spin_unlock_irqrestore(&otg->pd_set_reply_lock, flags);
+		ret = -EIO;
+		goto out_unlock;
+	}
+	reinit_completion(&otg->pd_set_ack);
+	otg->pd_set_opcode = opcode;
+	otg->pd_set_property = property;
+	otg->pd_set_result = -ETIMEDOUT;
+	otg->pd_set_pending = true;
+	spin_unlock_irqrestore(&otg->pd_set_reply_lock, flags);
+
+	ret = pmic_glink_send(otg->client, &msg, sizeof(msg));
+	if (!ret)
+		left = wait_for_completion_timeout(&otg->pd_set_ack,
+					 msecs_to_jiffies(BC_WAIT_TIME_MS));
+
+	spin_lock_irqsave(&otg->pd_set_reply_lock, flags);
+	if (ret || !left || !READ_ONCE(otg->service_up)) {
+		otg->pd_set_poisoned = true;
+		ret = ret ?: -ETIMEDOUT;
+	} else {
+		ret = otg->pd_set_result;
+		if (ret)
+			otg->pd_set_poisoned = true;
+	}
+	otg->pd_set_pending = false;
+	spin_unlock_irqrestore(&otg->pd_set_reply_lock, flags);
+out_unlock:
+	mutex_unlock(&otg->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(erhai_otg_fixed_pd_set);
+
 /* Decode only the defined SPR PDO slots, never scan arbitrary trailing words.
  * The mandatory first PDO is fixed vSafe5V with a nonzero current.
  * Zero is padding, not a PDO; a hole followed by data is malformed. */
@@ -1566,6 +1648,27 @@ static void erhai_otg_callback(const void *data, size_t len, void *priv)
 	 */
 	if (opcode == BC_USB_PROPERTY_SET || opcode == BC_BATTERY_PROPERTY_SET ||
 	    opcode == BC_USB_PROPERTY_GET || opcode == BC_BATTERY_PROPERTY_GET) {
+		unsigned long pd_flags;
+
+		spin_lock_irqsave(&otg->pd_set_reply_lock, pd_flags);
+		if (otg->pd_set_pending) {
+			if (opcode == otg->pd_set_opcode &&
+			    le32_to_cpu(hdr->owner) == PMIC_GLINK_OWNER_BATTMGR &&
+			    le32_to_cpu(hdr->type) == PMIC_GLINK_REQ_RESP &&
+			    len == sizeof(struct erhai_otg_resp_msg)) {
+				const struct erhai_otg_resp_msg *r = data;
+
+				if (le32_to_cpu(r->property) == otg->pd_set_property) {
+					otg->pd_set_result = le32_to_cpu(r->ret_code) ?
+						-EREMOTEIO : 0;
+					otg->pd_set_pending = false;
+					complete(&otg->pd_set_ack);
+				}
+			}
+			spin_unlock_irqrestore(&otg->pd_set_reply_lock, pd_flags);
+			return;
+		}
+		spin_unlock_irqrestore(&otg->pd_set_reply_lock, pd_flags);
 		if (opcode == BC_BATTERY_PROPERTY_GET &&
 		    len >= sizeof(struct erhai_otg_resp_msg)) {
 			const struct erhai_otg_resp_msg *r = data;
@@ -2119,6 +2222,8 @@ static int erhai_otg_probe(struct auxiliary_device *adev,
 	mutex_init(&otg->meta_lock);
 	spin_lock_init(&otg->meta_reply_lock);
 	spin_lock_init(&otg->pdo_reply_lock);
+	spin_lock_init(&otg->pd_set_reply_lock);
+	init_completion(&otg->pd_set_ack);
 	init_completion(&otg->pdo_ack);
 	erhai_otg_glink_dev = otg;
 	erhai_session_sync = erhai_otg_session_sync;
