@@ -9,6 +9,9 @@
 #include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/mutex.h>
+#include <linux/suspend.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -59,6 +62,16 @@ static unsigned int pwrseq_qcom_wcn_wlan_en_gap_ms = 3062;
 module_param_named(wlan_en_gap_ms, pwrseq_qcom_wcn_wlan_en_gap_ms, uint, 0644);
 MODULE_PARM_DESC(wlan_en_gap_ms,
 	"WLAN_EN de-assert (OFF) duration before the final re-assert (ms, default 3062 = cnss-measured)");
+
+/*
+ * Experimental resume-only optimization. Keep the vendor cold sequence
+ * unchanged by default; do not substitute the generic 100ms reset time for
+ * Erhai's measured 3062ms interval.
+ */
+static bool pwrseq_qcom_wcn_reuse_suspend_off;
+module_param_named(reuse_suspend_off, pwrseq_qcom_wcn_reuse_suspend_off, bool, 0644);
+MODULE_PARM_DESC(reuse_suspend_off,
+	"EXPERIMENTAL WCN7880 s2idle: reuse a verified long WLAN_EN off interval (default off)");
 
 /*
  * erhai/WCN7880 cold-boot-cal lever: "something in our code keeps the client
@@ -146,6 +159,9 @@ struct pwrseq_qcom_wcn_ctx {
 	struct device *dev;
 	bool is_wcn7880; /* erhai opt-in (qcom,wcn7880-rf-voltages present) */
 	struct delayed_work unvote_work; /* cnss-style post-cal rail unvote */
+	struct mutex wlan_seq_lock;
+	ktime_t wlan_asserted_at;
+	ktime_t wlan_suspend_off_at;
 };
 
 /* The wcn7880 per-rail voltage/load table (cnss-matched). */
@@ -422,25 +438,53 @@ static const struct pwrseq_unit_data pwrseq_qcom_wcn6855_bt_unit_data = {
 	.disable = pwrseq_qcom_wcn_bt_disable,
 };
 
+static bool pwrseq_wcn7880_reuse_off(bool enabled, bool s2idle, bool recorded,
+				    s64 off_ms, unsigned int gap_ms, int gpio)
+{
+	return enabled && s2idle && recorded && gpio == 0 &&
+	       off_ms >= (s64)max(gap_ms, 3062U);
+}
+
 static int pwrseq_qcom_wcn_wlan_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	unsigned int gap_ms, hold_ms;
+	int level = -EINVAL;
+	s64 off_ms = -1;
+	bool reuse = false;
 
+	mutex_lock(&ctx->wlan_seq_lock);
 	pwrseq_qcom_wcn_ensure_gpio_delay(ctx);
+	gap_ms = READ_ONCE(pwrseq_qcom_wcn_wlan_en_gap_ms);
+	hold_ms = READ_ONCE(pwrseq_qcom_wcn_wlan_en_hold_ms);
 
-	/* Replicate the cnss WLAN_EN power-cycle (see wlan_en_toggle above). */
-	if (ctx->is_wcn7880 && pwrseq_qcom_wcn_wlan_en_toggle) {
+	if (ctx->is_wcn7880 && READ_ONCE(pwrseq_qcom_wcn_wlan_en_toggle) &&
+	    READ_ONCE(pwrseq_qcom_wcn_reuse_suspend_off) &&
+	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    ctx->wlan_suspend_off_at && ctx->wlan_gpio) {
+		off_ms = ktime_ms_delta(ktime_get_boottime(), ctx->wlan_suspend_off_at);
+		level = gpiod_get_value_cansleep(ctx->wlan_gpio);
+		reuse = pwrseq_wcn7880_reuse_off(true, true, true, off_ms, gap_ms, level);
+	}
+	/* A recorded interval is one-shot, including on the fallback path. */
+	ctx->wlan_suspend_off_at = 0;
+	if (reuse)
+		dev_info(ctx->dev, "wcn7880: experimental s2idle WLAN_EN off interval %lldms reused\n",
+			 (long long)off_ms);
+
+	/* Replicate the cnss WLAN_EN power-cycle on every other path. */
+	if (ctx->is_wcn7880 && READ_ONCE(pwrseq_qcom_wcn_wlan_en_toggle) && !reuse) {
 		dev_info(ctx->dev, "wcn7880: WLAN_EN power-cycle (assert %ums -> de-assert %ums -> re-assert)\n",
-			 pwrseq_qcom_wcn_wlan_en_hold_ms,
-			 pwrseq_qcom_wcn_wlan_en_gap_ms);
+			 hold_ms, gap_ms);
 		gpiod_set_value_cansleep(ctx->wlan_gpio, 1);
-		msleep(pwrseq_qcom_wcn_wlan_en_hold_ms);
+		msleep(hold_ms);
 		gpiod_set_value_cansleep(ctx->wlan_gpio, 0);
-		msleep(pwrseq_qcom_wcn_wlan_en_gap_ms);
+		msleep(gap_ms);
 	}
 
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 1);
 	ctx->last_gpio_enable_jf = jiffies;
+	ctx->wlan_asserted_at = ktime_get_boottime();
 
 	/*
 	 * cnss removes its rail votes ~171 ms after sending mode=CALIBRATION,
@@ -454,17 +498,34 @@ static int pwrseq_qcom_wcn_wlan_enable(struct pwrseq_device *pwrseq)
 		schedule_delayed_work(&ctx->unvote_work,
 			msecs_to_jiffies(pwrseq_qcom_wcn_unvote_delay_ms));
 
+	mutex_unlock(&ctx->wlan_seq_lock);
 	return 0;
 }
 
 static int pwrseq_qcom_wcn_wlan_disable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	ktime_t now;
+	unsigned int hold_ms;
 
+	mutex_lock(&ctx->wlan_seq_lock);
 	if (ctx->is_wcn7880)
 		cancel_delayed_work_sync(&ctx->unvote_work);
 
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 0);
+	now = ktime_get_boottime();
+	hold_ms = max(READ_ONCE(pwrseq_qcom_wcn_wlan_en_hold_ms), 166U);
+	ctx->wlan_suspend_off_at = 0;
+	/* Only credit a normal, previously asserted WLAN target, in s2idle. */
+	if (ctx->is_wcn7880 && READ_ONCE(pwrseq_qcom_wcn_wlan_en_toggle) &&
+	    READ_ONCE(pwrseq_qcom_wcn_reuse_suspend_off) &&
+	    pm_suspend_target_state == PM_SUSPEND_TO_IDLE && ctx->wlan_gpio &&
+	    ctx->wlan_asserted_at &&
+	    ktime_ms_delta(now, ctx->wlan_asserted_at) >= (s64)hold_ms &&
+	    gpiod_get_value_cansleep(ctx->wlan_gpio) == 0)
+		ctx->wlan_suspend_off_at = now;
+	ctx->wlan_asserted_at = 0;
+	mutex_unlock(&ctx->wlan_seq_lock);
 
 	return 0;
 }
@@ -489,6 +550,9 @@ void pwrseq_qcom_wcn_erhai_power_cycle(void)
 	if (!ctx || !ctx->is_wcn7880 || !ctx->wlan_gpio)
 		return;
 
+	mutex_lock(&ctx->wlan_seq_lock);
+	ctx->wlan_asserted_at = 0;
+	ctx->wlan_suspend_off_at = 0;
 	dev_info(ctx->dev,
 		 "erhai: WLAN_EN cal->mission power-cycle (de-assert %u ms -> re-assert)\n",
 		 pwrseq_qcom_wcn_wlan_en_gap_ms);
@@ -503,6 +567,7 @@ void pwrseq_qcom_wcn_erhai_power_cycle(void)
 	pwrseq_wcn7880_apply_floors(ctx);
 	gpiod_set_value_cansleep(ctx->wlan_gpio, 1);
 	ctx->last_gpio_enable_jf = jiffies;
+	mutex_unlock(&ctx->wlan_seq_lock);
 }
 EXPORT_SYMBOL_GPL(pwrseq_qcom_wcn_erhai_power_cycle);
 
@@ -521,6 +586,9 @@ void pwrseq_qcom_wcn_erhai_wlan_en(bool on)
 	if (!ctx || !ctx->is_wcn7880 || !ctx->wlan_gpio)
 		return;
 
+	mutex_lock(&ctx->wlan_seq_lock);
+	ctx->wlan_asserted_at = 0;
+	ctx->wlan_suspend_off_at = 0;
 	if (on) {
 		pwrseq_wcn7880_apply_floors(ctx);
 		gpiod_set_value_cansleep(ctx->wlan_gpio, 1);
@@ -531,6 +599,7 @@ void pwrseq_qcom_wcn_erhai_wlan_en(bool on)
 		gpiod_set_value_cansleep(ctx->wlan_gpio, 0);
 		dev_info(ctx->dev, "erhai: WLAN_EN de-assert (cal->mission link down)\n");
 	}
+	mutex_unlock(&ctx->wlan_seq_lock);
 }
 EXPORT_SYMBOL_GPL(pwrseq_qcom_wcn_erhai_wlan_en);
 
@@ -812,6 +881,7 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 
 	ctx->of_node = dev->of_node;
 	ctx->dev = dev;
+	mutex_init(&ctx->wlan_seq_lock);
 
 	ctx->pdata = device_get_match_data(dev);
 	if (!ctx->pdata)
