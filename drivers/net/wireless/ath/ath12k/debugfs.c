@@ -1222,13 +1222,30 @@ static const struct file_operations fops_device_dp_stats = {
 	.llseek = default_llseek,
 };
 
+/* Pdev setup runs again after firmware restart; the soc directory lives on. */
+static void ath12k_debugfs_pdev_file(struct ath12k_base *ab, const char *name,
+				    umode_t mode, const struct file_operations *fops)
+{
+	struct dentry *entry;
+
+	if (IS_ERR_OR_NULL(ab->debugfs_soc))
+		return;
+	entry = debugfs_lookup(name, ab->debugfs_soc);
+	if (IS_ERR(entry))
+		return;
+	if (entry) {
+		dput(entry);
+		return;
+	}
+	debugfs_create_file(name, mode, ab->debugfs_soc, ab, fops);
+}
+
 void ath12k_debugfs_pdev_create(struct ath12k_base *ab)
 {
-	debugfs_create_file("simulate_fw_crash", 0600, ab->debugfs_soc, ab,
-			    &fops_simulate_fw_crash);
-
-	debugfs_create_file("device_dp_stats", 0400, ab->debugfs_soc, ab,
-			    &fops_device_dp_stats);
+	ath12k_debugfs_pdev_file(ab, "simulate_fw_crash", 0600,
+				&fops_simulate_fw_crash);
+	ath12k_debugfs_pdev_file(ab, "device_dp_stats", 0400,
+				&fops_device_dp_stats);
 }
 
 void ath12k_debugfs_soc_create(struct ath12k_base *ab)
