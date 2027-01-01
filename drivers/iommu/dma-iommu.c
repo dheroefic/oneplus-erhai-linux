@@ -775,7 +775,7 @@ static dma_addr_t iommu_dma_alloc_iova(struct iommu_domain *domain,
 	dma_limit = min_not_zero(dma_limit, dev->bus_dma_limit);
 
 	if (domain->geometry.force_aperture)
-		dma_limit = min(dma_limit, (u64)domain->geometry.aperture_end);
+		dma_limit = min_t(u64, dma_limit, domain->geometry.aperture_end);
 
 	/*
 	 * Try to use all the 32-bit PCI addresses first. The original SAC vs.
@@ -814,13 +814,34 @@ done:
  * ranges exist, their total size, the largest free gap and the biggest holders.
  * Called only from fastrpc's mapping-failure path (rare), so it prints at warn.
  */
+static void erhai_iova_record_hole(unsigned long long holes[4],
+				   unsigned long long holes_at[4],
+				   unsigned long long gap,
+				   unsigned long long at)
+{
+	int i, j;
+
+	for (i = 0; i < 4; i++) {
+		if (gap <= holes[i])
+			continue;
+		for (j = 3; j > i; j--) {
+			holes[j] = holes[j - 1];
+			holes_at[j] = holes_at[j - 1];
+		}
+		holes[i] = gap;
+		holes_at[i] = at;
+		break;
+	}
+}
+
 void iommu_dma_dump_iova(struct device *dev)
 {
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 	struct iommu_dma_cookie *cookie;
 	struct iova_domain *iovad;
-	unsigned long shift, flags, prev_end, limit_pfn;
-	unsigned long long total = 0, gap_max = 0, gap_at = 0;
+	unsigned long shift, flags;
+	u64 prev_end, limit_pfn, dma_limit;
+	unsigned long long total = 0;
 	unsigned long long big_sz[8] = { }, big_lo[8] = { };
 	unsigned long long holes[4] = { }, holes_at[4] = { };
 	unsigned int count = 0;
@@ -835,44 +856,39 @@ void iommu_dma_dump_iova(struct device *dev)
 	iovad = &cookie->iovad;
 	shift = iova_shift(iovad);
 
-	limit_pfn = (unsigned long)(((u64)dma_get_mask(dev) + 1) >> shift);
-	if (domain->geometry.force_aperture) {
-		unsigned long ap = (unsigned long)
-			(((u64)domain->geometry.aperture_end + 1) >> shift);
-
-		if (ap < limit_pfn)
-			limit_pfn = ap;
-	}
+	dma_limit = dma_get_mask(dev);
+	if (domain->geometry.force_aperture)
+		dma_limit = min_t(u64, dma_limit, domain->geometry.aperture_end);
+	/* Compute the exclusive PFN limit without overflowing a full DMA mask. */
+	limit_pfn = dma_limit >> shift;
+	if ((dma_limit & (iovad->granule - 1)) == iovad->granule - 1)
+		limit_pfn++;
+	if (!limit_pfn)
+		return;
 
 	spin_lock_irqsave(&iovad->iova_rbtree_lock, flags);
 	prev_end = iovad->start_pfn;
 	for (n = rb_first(&iovad->rbroot); n; n = rb_next(n)) {
 		struct iova *iv = container_of(n, struct iova, node);
-		unsigned long long lo = (u64)iv->pfn_lo << shift;
-		unsigned long long sz =
-			((u64)iv->pfn_hi + 1 - iv->pfn_lo) << shift;
+		u64 first, end;
+		unsigned long long lo, sz;
 
-		if (iv->pfn_lo > prev_end) {
-			unsigned long long gap =
-				((u64)iv->pfn_lo - prev_end) << shift;
+		/* The rbtree lookup anchor is not an allocated address range. */
+		if (iv == &iovad->anchor)
+			continue;
+		if ((u64)iv->pfn_lo >= limit_pfn)
+			break;
+		first = max_t(u64, iv->pfn_lo, iovad->start_pfn);
+		end = min((u64)iv->pfn_hi + 1, limit_pfn);
+		if (end <= first)
+			continue;
+		lo = first << shift;
+		sz = (end - first) << shift;
 
-			/* remember the 4 biggest holes, not just the biggest */
-			for (i = 3; i >= 0; i--) {
-				if (gap > holes[i]) {
-					for (j = 3; j > i; j--) {
-						holes[j] = holes[j - 1];
-						holes_at[j] = holes_at[j - 1];
-					}
-					holes[i] = gap;
-					holes_at[i] = (u64)prev_end << shift;
-					break;
-				}
-			}
-			if (gap > gap_max) {
-				gap_max = gap;
-				gap_at = (u64)prev_end << shift;
-			}
-		}
+		if (first > prev_end)
+			erhai_iova_record_hole(holes, holes_at,
+					      (first - prev_end) << shift,
+					      prev_end << shift);
 		total += sz;
 		count++;
 		if (count <= 240)
@@ -890,24 +906,16 @@ void iommu_dma_dump_iova(struct device *dev)
 				break;
 			}
 		}
-		prev_end = iv->pfn_hi + 1;
+		prev_end = max(prev_end, end);
 	}
-	if (limit_pfn > prev_end) {
-		unsigned long long gap = ((u64)limit_pfn - prev_end) << shift;
-
-		if (gap > holes[0]) {
-			holes[0] = gap;
-			holes_at[0] = (u64)prev_end << shift;
-		}
-		if (gap > gap_max) {
-			gap_max = gap;
-			gap_at = (u64)prev_end << shift;
-		}
-	}
+	if (limit_pfn > prev_end)
+		erhai_iova_record_hole(holes, holes_at,
+				      (limit_pfn - prev_end) << shift,
+				      prev_end << shift);
 	spin_unlock_irqrestore(&iovad->iova_rbtree_lock, flags);
 
-	dev_warn(dev, "erhai: IOVA dump: %u ranges, 0x%llx bytes total; largest free gap 0x%llx at 0x%llx; limit 0x%llx; granule 0x%lx; iova start 0x%llx\n",
-		 count, total, gap_max, gap_at, (u64)limit_pfn << shift,
+	dev_warn(dev, "erhai: IOVA dump: %u ranges, 0x%llx bytes within DMA window; largest free gap 0x%llx at 0x%llx; exclusive limit PFN 0x%llx; DMA mask 0x%llx; granule 0x%lx; iova start 0x%llx\n",
+		 count, total, holes[0], holes_at[0], limit_pfn, dma_limit,
 		 iovad->granule, (u64)iovad->start_pfn << shift);
 	for (i = 0; i < 4; i++)
 		dev_warn(dev, "erhai: top hole %d: 0x%llx bytes at 0x%llx\n",
@@ -952,6 +960,8 @@ void iommu_dma_iova_summary(struct device *dev, const char *tag)
 	for (n = rb_first(&iovad->rbroot); n; n = rb_next(n)) {
 		struct iova *iv = container_of(n, struct iova, node);
 
+		if (iv == &iovad->anchor)
+			continue;
 		total += ((u64)iv->pfn_hi + 1 - iv->pfn_lo) << shift;
 		count++;
 	}
@@ -1031,6 +1041,8 @@ void iommu_dma_iova_residue(struct device *dev, const char *tag,
 		unsigned long long lo = (u64)iv->pfn_lo << shift;
 		bool seen = false;
 
+		if (iv == &iovad->anchor)
+			continue;
 		total += sz;
 		count++;
 
