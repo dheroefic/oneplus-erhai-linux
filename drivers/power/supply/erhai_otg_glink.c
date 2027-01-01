@@ -54,6 +54,7 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/jiffies.h>
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -61,6 +62,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
 
@@ -106,11 +108,16 @@
  * qcom_battmgr sends; subset used by the ADSP battery psy below).
  */
 #define BC_BATT_STATUS			0
+#define BC_BATT_HEALTH			1
 #define BC_BATT_PRESENT			2
 #define BC_BATT_CAPACITY		4
+#define BC_BATT_SOH			5
 #define BC_BATT_VOLT_NOW		7
 #define BC_BATT_CURR_NOW		9
 #define BC_BATT_TEMP			12
+#define BC_BATT_CYCLE_COUNT		15
+#define BC_BATT_CHG_FULL_DESIGN		16
+#define BC_BATT_CHG_FULL		17
 #define BC_USB_ONLINE			0
 
 /* battery notification values (BC_NOTIFY_IND payload). */
@@ -292,6 +299,28 @@ struct erhai_otg_notify_req_msg {
 	__le32 high_capacity;
 };
 
+/* Optional QBG telemetry is rate-limited and never fetched during a
+ * confirmed attached charging session. Capacity is static/slow metadata. */
+#define ERHAI_META_OFFLINE_MS 5000
+#define ERHAI_META_INTERVAL_MS 5000
+#define ERHAI_META_HEALTH_MS 60000
+#define ERHAI_META_STATIC_MS 3600000
+#define ERHAI_META_FAILURE_MS 300000
+/* Optional metadata must not hold the charger request channel for the
+ * full normal transaction timeout when an adapter is attached concurrently. */
+#define ERHAI_META_GET_TIMEOUT_MS 300
+
+enum erhai_meta_index {
+	ERHAI_META_HEALTH, ERHAI_META_SOH, ERHAI_META_CYCLES,
+	ERHAI_META_DESIGN, ERHAI_META_FULL, ERHAI_META_COUNT
+};
+
+struct erhai_meta_cache {
+	unsigned long expires;
+	int value;
+	bool valid;
+};
+
 struct erhai_otg {
 	struct device *dev;
 	struct pmic_glink_client *client;
@@ -349,6 +378,15 @@ struct erhai_otg {
 	struct power_supply *bat_psy;
 	struct power_supply *usb_psy;
 	bool psy_registered;
+	/* Optional metadata cache is separate from charging state. */
+	struct mutex meta_lock;
+	struct erhai_meta_cache meta[ERHAI_META_COUNT];
+	unsigned long meta_offline_until;
+	unsigned long meta_next;
+	/* Only optional GET replies use this guard; never ACK a later charge request. */
+	spinlock_t meta_reply_lock;
+	u32 meta_pending_property;
+	bool meta_timeout;
 	u32 resp_property;
 	u32 resp_value;
 	/* last BC_PPS_READ_BUFFER reply (same ack/lock as the property ops) */
@@ -442,8 +480,31 @@ static int erhai_otg_gauge_soc(void)
  * (the pack current is signed; in the ADSP's vendor convention it is NEGATIVE
  * while charging) without confusing it with an errno.
  */
-static int erhai_otg_get_op_s32(struct erhai_otg *otg, u32 opcode, u32 property,
-				int *out)
+static bool erhai_meta_property(u32 property)
+{
+	switch (property) {
+	case BC_BATT_HEALTH:
+	case BC_BATT_SOH:
+	case BC_BATT_CYCLE_COUNT:
+	case BC_BATT_CHG_FULL_DESIGN:
+	case BC_BATT_CHG_FULL:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void erhai_meta_pending(struct erhai_otg *otg, u32 property)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&otg->meta_reply_lock, flags);
+	WRITE_ONCE(otg->meta_pending_property, property);
+	spin_unlock_irqrestore(&otg->meta_reply_lock, flags);
+}
+
+static int erhai_otg_get_op_s32_mode(struct erhai_otg *otg, u32 opcode,
+				     u32 property, int *out, bool metadata)
 {
 	struct erhai_otg_set_msg msg = {
 		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
@@ -456,7 +517,28 @@ static int erhai_otg_get_op_s32(struct erhai_otg *otg, u32 opcode, u32 property,
 	unsigned long left;
 	int ret;
 
-	mutex_lock(&otg->lock);
+	bool online_query = opcode == BC_USB_PROPERTY_GET &&
+			    property == BC_USB_ONLINE;
+
+	if (metadata) {
+		unsigned long offline_until;
+
+		if (opcode != BC_BATTERY_PROPERTY_GET || !erhai_meta_property(property))
+			return -EINVAL;
+		if (!mutex_trylock(&otg->lock))
+			return -EAGAIN;
+		offline_until = READ_ONCE(otg->meta_offline_until);
+		if (otg->meta_timeout || !offline_until || !time_before(jiffies, offline_until) ||
+		    (otg->meta_next && time_before(jiffies, otg->meta_next))) {
+			mutex_unlock(&otg->lock);
+			return -EAGAIN;
+		}
+		otg->meta_next = (jiffies + msecs_to_jiffies(ERHAI_META_INTERVAL_MS)) | 1;
+	} else {
+		mutex_lock(&otg->lock);
+	}
+	if (online_query)
+		WRITE_ONCE(otg->meta_offline_until, 0);
 
 	if (!otg->service_up) {
 		mutex_unlock(&otg->lock);
@@ -468,15 +550,25 @@ static int erhai_otg_get_op_s32(struct erhai_otg *otg, u32 opcode, u32 property,
 	otg->resp_property = (u32)-1;
 	otg->resp_value = 0;
 
+	if (metadata)
+		erhai_meta_pending(otg, property);
 	ret = pmic_glink_send(otg->client, &msg, sizeof(msg));
 	if (ret < 0) {
+		if (metadata)
+			erhai_meta_pending(otg, 0);
 		mutex_unlock(&otg->lock);
 		return ret;
 	}
 
 	left = wait_for_completion_timeout(&otg->ack,
-					   msecs_to_jiffies(BC_WAIT_TIME_MS));
+					   msecs_to_jiffies(metadata ? ERHAI_META_GET_TIMEOUT_MS : BC_WAIT_TIME_MS));
+	if (metadata)
+		erhai_meta_pending(otg, 0);
 	if (!left) {
+		/* An unsupported/hung optional property must not repeatedly
+		 * occupy the shared charger request channel. */
+		if (metadata)
+			otg->meta_timeout = true;
 		mutex_unlock(&otg->lock);
 		dev_warn(otg->dev,
 			 "no reply for GET %#x property %u (timed out)\n",
@@ -493,8 +585,17 @@ static int erhai_otg_get_op_s32(struct erhai_otg *otg, u32 opcode, u32 property,
 		ret = -ENODATA;
 	}
 
+	if (online_query && !ret && *out == 0)
+		WRITE_ONCE(otg->meta_offline_until,
+			   (jiffies + msecs_to_jiffies(ERHAI_META_OFFLINE_MS)) | 1);
 	mutex_unlock(&otg->lock);
 	return ret;
+}
+
+static int erhai_otg_get_op_s32(struct erhai_otg *otg, u32 opcode, u32 property,
+				int *out)
+{
+	return erhai_otg_get_op_s32_mode(otg, opcode, property, out, false);
 }
 
 /*
@@ -1268,6 +1369,29 @@ static void erhai_otg_callback(const void *data, size_t len, void *priv)
 	 */
 	if (opcode == BC_USB_PROPERTY_SET || opcode == BC_BATTERY_PROPERTY_SET ||
 	    opcode == BC_USB_PROPERTY_GET || opcode == BC_BATTERY_PROPERTY_GET) {
+		if (opcode == BC_BATTERY_PROPERTY_GET &&
+		    len >= sizeof(struct erhai_otg_resp_msg)) {
+			const struct erhai_otg_resp_msg *r = data;
+			u32 property = le32_to_cpu(r->property);
+
+			if (erhai_meta_property(property)) {
+				unsigned long flags;
+
+				spin_lock_irqsave(&otg->meta_reply_lock, flags);
+				if (otg->meta_pending_property == property) {
+					otg->error = le32_to_cpu(r->ret_code) ? -EINVAL : 0;
+					otg->resp_property = property;
+					otg->resp_value = le32_to_cpu(r->value);
+					complete(&otg->ack);
+				}
+				spin_unlock_irqrestore(&otg->meta_reply_lock, flags);
+				return;
+			}
+		}
+		/* Only the matching well-formed optional reply may complete
+		 * an optional request; all normal reply handling is unchanged. */
+		if (READ_ONCE(otg->meta_pending_property))
+			return;
 		if (len >= sizeof(struct erhai_otg_resp_msg)) {
 			const struct erhai_otg_resp_msg *r = data;
 
@@ -1310,6 +1434,8 @@ static void erhai_otg_callback(const void *data, size_t len, void *priv)
 	    len >= sizeof(struct erhai_otg_notify_msg)) {
 		const struct erhai_otg_notify_msg *n = data;
 		u32 ev = le32_to_cpu(n->notification);
+
+		WRITE_ONCE(otg->meta_offline_until, 0);
 
 		if (ev == BC_OTG_ENABLE) {
 			cancel_delayed_work(&otg->vbus_off_work);
@@ -1358,6 +1484,69 @@ static void erhai_otg_notify_enable(struct erhai_otg *otg)
  * at each read — verify against Android on the first live boot.
  */
 
+/*
+ * These are the same BATTERY GET fields exposed by the upstream Erhai
+ * qcom_battmgr mapping. The Pad 3 firmware's actual values are not yet
+ * validated, so reject unsupported/malformed values instead of estimating.
+ * Linux expects raw percentages, cycle counts, and capacity in micro-Ah.
+ */
+static bool erhai_meta_valid(enum erhai_meta_index idx, int value)
+{
+	switch (idx) {
+	case ERHAI_META_HEALTH:
+		return value >= POWER_SUPPLY_HEALTH_GOOD &&
+		       value <= POWER_SUPPLY_HEALTH_CELL_IMBALANCE;
+	case ERHAI_META_SOH:
+		return value > 0 && value <= 100;
+	case ERHAI_META_CYCLES:
+		return value >= 0 && value <= 100000;
+	case ERHAI_META_DESIGN:
+	case ERHAI_META_FULL:
+		return value >= 1000000 && value <= 30000000;
+	default:
+		return false;
+	}
+}
+
+static int erhai_otg_meta_get(struct erhai_otg *otg, enum erhai_meta_index idx,
+			      u32 prop, union power_supply_propval *val)
+{
+	struct erhai_meta_cache *cache = &otg->meta[idx];
+	unsigned int ttl = idx == ERHAI_META_HEALTH ?
+		ERHAI_META_HEALTH_MS : ERHAI_META_STATIC_MS;
+	int value, ret;
+
+	/* power_supply uevents can read all advertised fields in a burst. */
+	if (!mutex_trylock(&otg->meta_lock))
+		return -ENODATA;
+	if (cache->expires && time_before(jiffies, cache->expires)) {
+		ret = cache->valid ? 0 : -ENODATA;
+		if (!ret)
+			val->intval = cache->value;
+		goto out;
+	}
+
+	ret = erhai_otg_get_op_s32_mode(otg, BC_BATTERY_PROPERTY_GET,
+				       prop, &value, true);
+	if (ret == -EAGAIN) {
+		ret = -ENODATA;
+		goto out;
+	}
+	cache->valid = !ret && erhai_meta_valid(idx, value);
+	if (!cache->valid) {
+		cache->expires = (jiffies + msecs_to_jiffies(ERHAI_META_FAILURE_MS)) | 1;
+		ret = -ENODATA;
+		goto out;
+	}
+	cache->value = value;
+	cache->expires = (jiffies + msecs_to_jiffies(ttl)) | 1;
+	val->intval = value;
+	ret = 0;
+out:
+	mutex_unlock(&otg->meta_lock);
+	return ret;
+}
+
 static int erhai_otg_bat_get_property(struct power_supply *psy,
 				      enum power_supply_property psp,
 				      union power_supply_propval *val)
@@ -1369,6 +1558,16 @@ static int erhai_otg_bat_get_property(struct power_supply *psy,
 		return -EAGAIN;
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_HEALTH:
+		return erhai_otg_meta_get(otg, ERHAI_META_HEALTH, BC_BATT_HEALTH, val);
+	case POWER_SUPPLY_PROP_STATE_OF_HEALTH:
+		return erhai_otg_meta_get(otg, ERHAI_META_SOH, BC_BATT_SOH, val);
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		return erhai_otg_meta_get(otg, ERHAI_META_CYCLES, BC_BATT_CYCLE_COUNT, val);
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		return erhai_otg_meta_get(otg, ERHAI_META_DESIGN, BC_BATT_CHG_FULL_DESIGN, val);
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		return erhai_otg_meta_get(otg, ERHAI_META_FULL, BC_BATT_CHG_FULL, val);
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
 		return 0;
@@ -1437,6 +1636,11 @@ static int erhai_otg_bat_get_property(struct power_supply *psy,
 }
 
 static const enum power_supply_property erhai_adsp_bat_props[] = {
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_CAPACITY,
@@ -1612,6 +1816,7 @@ static void erhai_otg_pdr_notify(void *priv, int state)
 {
 	struct erhai_otg *otg = priv;
 
+	WRITE_ONCE(otg->meta_offline_until, 0);
 	if (state == SERVREG_SERVICE_STATE_UP) {
 		otg->service_up = true;
 		schedule_work(&otg->arm_work);
@@ -1685,6 +1890,8 @@ static int erhai_otg_probe(struct auxiliary_device *adev,
 	otg->dev = dev;
 	mutex_init(&otg->lock);
 	mutex_init(&otg->vbus_lock);
+	mutex_init(&otg->meta_lock);
+	spin_lock_init(&otg->meta_reply_lock);
 	erhai_otg_glink_dev = otg;
 	erhai_session_sync = erhai_otg_session_sync;
 	init_completion(&otg->ack);
