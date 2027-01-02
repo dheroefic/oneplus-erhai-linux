@@ -1559,6 +1559,9 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 	ctx->cctx = cctx;
 	init_completion(&ctx->work);
 	INIT_WORK(&ctx->put_work, fastrpc_context_put_wq);
+	kref_init(&ctx->refcount);
+	/* No response kref is outstanding until invoke_send publishes it. */
+	set_bit(0, &ctx->reply_put_done);
 
 	spin_lock(&user->lock);
 	list_add_tail(&ctx->node, &user->pending);
@@ -1575,8 +1578,6 @@ static struct fastrpc_invoke_ctx *fastrpc_context_alloc(
 		     FIELD_PREP(FASTRPC_CTXID_SEQ_MASK,
 				(u64)atomic_inc_return(&cctx->ctx_seq));
 	spin_unlock_irqrestore(&cctx->lock, flags);
-
-	kref_init(&ctx->refcount);
 
 	return ctx;
 err_idr:
@@ -2185,17 +2186,13 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
 	fastrpc_context_get(ctx);
+	clear_bit(0, &ctx->reply_put_done);
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
 
-	if (ret) {
-		/*
-		 * erhai: this drops the reference taken above, so a response
-		 * that still races in must not put it a second time.
-		 */
-		test_and_set_bit(0, &ctx->reply_put_done);
+	/* Send failure owns the reference only if no reply claimed it. */
+	if (ret && !test_and_set_bit(0, &ctx->reply_put_done))
 		fastrpc_context_put(ctx);
-	}
 
 	return ret;
 
@@ -3915,58 +3912,36 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
 
 	spin_lock_irqsave(&cctx->lock, flags);
 	ctx = idr_find(&cctx->ctx_idr, ctxid);
-	spin_unlock_irqrestore(&cctx->lock, flags);
-
 	if (!ctx) {
+		spin_unlock_irqrestore(&cctx->lock, flags);
 		dev_err(&rpdev->dev, "No context ID matches response\n");
 		return -ENOENT;
 	}
 
-	/*
-	 * Validate the sequence number embedded in the upper bits of the
-	 * context ID.  Under high concurrency the IDR slot can be recycled
-	 * for a new request before a late (or duplicate) glink COMPLETE
-	 * response for the previous request arrives.  Without this check the
-	 * driver would call complete() on the wrong context, waking a thread
-	 * whose buffers are still being accessed by the DSP.
+	/* IDR lookup, sequence comparison and reply ownership claim must be
+	 * atomic with context destruction (idr_remove uses this same lock).
 	 */
 	if (FIELD_GET(FASTRPC_CTXID_SEQ_MASK, rsp->ctx) !=
 	    FIELD_GET(FASTRPC_CTXID_SEQ_MASK, ctx->ctxid)) {
-		dev_dbg(&rpdev->dev,
-			"Stale glink response ctx 0x%llx (expected seq 0x%llx), dropping\n",
-			rsp->ctx,
-			FIELD_GET(FASTRPC_CTXID_SEQ_MASK, ctx->ctxid));
+		spin_unlock_irqrestore(&cctx->lock, flags);
+		dev_dbg(&rpdev->dev, "Stale glink response ctx 0x%llx dropped\n",
+			rsp->ctx);
+		return 0;
+	}
+	if (test_and_set_bit(0, &ctx->reply_put_done)) {
+		spin_unlock_irqrestore(&cctx->lock, flags);
+		dev_warn_ratelimited(&rpdev->dev,
+				     "erhai: duplicate COMPLETE for ctx 0x%llx ignored\n",
+				     rsp->ctx);
 		return 0;
 	}
 
 	ctx->retval = rsp->retval;
 	ctx->is_work_done = true;
 	complete(&ctx->work);
-
-	/*
-	 * The DMA buffer associated with the context cannot be freed in
-	 * interrupt context so schedule it through a worker thread to
-	 * avoid a kernel BUG.
-	 *
-	 * erhai: the reference this put releases was taken in
-	 * fastrpc_invoke_send() and belongs to the RESPONSE -- so it must be
-	 * released exactly once.  A duplicated (or replayed) glink COMPLETE for
-	 * a context that is still alive would otherwise put it twice: the
-	 * second put frees the context while it is still linked in
-	 * fastrpc_user->pending, and whoever puts that dangling entry later
-	 * (fastrpc_user_free() or the fd-close release) walks freed memory --
-	 * observed 2026-10-23 as
-	 *   refcount_t: underflow; use-after-free
-	 *   fastrpc_context_free <- kref_put <- fastrpc_device_release
-	 * The sequence-number check above only rejects responses for a RECYCLED
-	 * ctxid; this one covers the same live context answering twice.
-	 */
-	if (!test_and_set_bit(0, &ctx->reply_put_done))
-		schedule_work(&ctx->put_work);
-	else
-		dev_warn_ratelimited(&rpdev->dev,
-				     "erhai: duplicate COMPLETE for ctx 0x%llx ignored\n",
-				     rsp->ctx);
+	/* The send kref belongs exclusively to this worker now. */
+	schedule_work(&ctx->put_work);
+	spin_unlock_irqrestore(&cctx->lock, flags);
 
 	return 0;
 }
