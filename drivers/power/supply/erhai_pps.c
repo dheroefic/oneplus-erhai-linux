@@ -62,6 +62,8 @@
 #include <linux/slab.h>
 #include <linux/jiffies.h>
 #include <linux/workqueue.h>
+#include <linux/suspend.h>
+#include <linux/wait.h>
 
 #include "erhai_otg_glink.h"
 #include "sc8547a.h"
@@ -474,11 +476,25 @@ static const char *const pps_state_names[PPS_LAST_STATE] = {
 #define PPS_EXIT_REASON_SET_FAIL	"prop-set-failed"
 #define PPS_EXIT_REASON_RAMP_TIMEOUT	"vbus-not-rising"
 #define PPS_EXIT_REASON_FORCED		"forced"
+#define PPS_EXIT_REASON_SLEEP		"suspend-handoff"
+
+/* Low bits encode phase; high bits tag a serialized PM attempt. */
+#define PPS_SLEEP_PHASE_BITS 3
+#define PPS_SLEEP_PHASE_MASK ((1ULL << PPS_SLEEP_PHASE_BITS) - 1)
+#define PPS_SLEEP_BUDGET_MS 250
+enum pps_sleep_phase {
+	PPS_SLEEP_OPEN, PPS_SLEEP_REQUESTED, PPS_SLEEP_READY,
+	PPS_SLEEP_CLAIMED, PPS_SLEEP_BLOCKED,
+};
 
 struct erhai_pps {
 	struct delayed_work	work;
 	struct dentry		*debugfs;
 	bool			stopping;
+	atomic64_t		sleep_gate;
+	unsigned long		sleep_deadline;
+	wait_queue_head_t	sleep_wait;
+	struct notifier_block	pm_nb;
 
 	enum pps_state		state;
 	const char		*last_reason;
@@ -536,6 +552,7 @@ struct erhai_pps {
 	unsigned int		cp_drops;
 
 	/* pump controller (c3) */
+	bool			host_charge_owned; /* latched before the first PPS write */
 	bool			buck_off;	/* ICL 0 written for the pump */
 	bool			adc_held;	/* sc8547a ADC held on for the session */
 	unsigned long		cp_lift_since;	/* entry request sent (0 = not lifting) */
@@ -893,6 +910,7 @@ static void pps_finish_exit(struct erhai_pps *p)
 		pr_warn_ratelimited("erhai_pps: 5 V cleanup pending; retrying\n");
 		return;
 	}
+	p->host_charge_owned = false;
 	/* pps_revert has confirmed 5V/disconnect. Only a clean SOC
 	 * cutoff (not a thermal, voltage or transport fault) qualifies
 	 * a previously PPS-classified source for fixed PD. */
@@ -1756,6 +1774,7 @@ static bool pps_taper_reconnect(struct erhai_pps *p, int online)
 		pps_sc_adc_hold(false);
 		p->adc_held = false;
 	}
+	p->host_charge_owned = false;
 	p->session_epoch = epoch;
 	p->plug_logged = false;
 	p->pd9v = 0;
@@ -1901,6 +1920,7 @@ static void pps_poll(struct erhai_pps *p)
 		 * the PDO caps input at ~1.3 A.  The sequence below delivers
 		 * 8.2-8.6 V x 3 A in ~= 24 W, pack 3.6-4 A and climbing.
 		 */
+		p->host_charge_owned = true;
 		rc = pps_usb_set(PPS_PROP_USB_PPS_VOOCPHY_ENABLE,
 				 pps_voocphy_enable ? 1 : 0);
 		if (rc)
@@ -2208,16 +2228,94 @@ static void pps_trace_sample(struct erhai_pps *p)
 	trace_erhai_pps_sample(&s);
 }
 
+/* A freezable queue is the last I/O barrier. PREPARE must not allow
+ * freezing a host-owned pump/watchdog, or an uncertain handoff. */
+static u64 pps_sleep_phase(u64 token)
+{
+	return token & PPS_SLEEP_PHASE_MASK;
+}
+
+static u64 pps_sleep_set_phase(u64 token, enum pps_sleep_phase phase)
+{
+	return (token & ~PPS_SLEEP_PHASE_MASK) | phase;
+}
+
+static void pps_sleep_kick(struct erhai_pps *p)
+{
+	if (!READ_ONCE(p->stopping))
+		mod_delayed_work(system_freezable_wq, &p->work, 0);
+}
+
+/* Called with pps_lock. These states have not started the host's
+ * elevated transaction, or completed its checked physical handoff.
+ * No GPIO, I2C, GLINK or serial VOOC ownership change on this path. */
+static bool pps_sleep_host_clean(struct erhai_pps *p)
+{
+	return !p->host_charge_owned && !p->pd9v_reserved &&
+	       !p->buck_off && !p->adc_held &&
+	       !p->cp_lift_since && !p->slave_since &&
+	       !p->set_volt_mv && !p->set_curr_ma &&
+	       (p->state == PPS_IDLE || p->state == PPS_ARMED ||
+		p->state == PPS_NEGOTIATE);
+}
+
+/* Worker-only slow path: ordinary, checked PPS exit. No forced fixed-PD
+ * rollback and no new writes when source identity/serial ownership is
+ * already ambiguous. The existing transport cannot guarantee a physical
+ * cable won't change mid-call; revalidate before publishing evidence. */
+static void pps_sleep_work(struct erhai_pps *p, u64 request)
+{
+	u64 epoch, after;
+	bool clean = pps_sleep_host_clean(p);
+
+	if (!clean && !p->pd9v_reserved && p->state >= PPS_RAMP &&
+	    p->state <= PPS_EXIT && p->session_epoch_valid &&
+	    !pps_charge_epoch(&epoch) && epoch && epoch == p->session_epoch &&
+	    !pps_sc_delivering() && !pps_sc_identifying() &&
+	    (u64)atomic64_read_acquire(&p->sleep_gate) == request &&
+	    time_before(jiffies, READ_ONCE(p->sleep_deadline))) {
+		if (p->state == PPS_EXIT)
+			pps_finish_exit(p);
+		else
+			pps_exit(p, PPS_EXIT_REASON_SLEEP);
+		clean = pps_sleep_host_clean(p) &&
+			!pps_charge_epoch(&after) && epoch == after;
+	}
+	if (clean && p->state != PPS_IDLE)
+		pps_enter(p, PPS_IDLE, "suspend-parked");
+
+	/* A timed-out request can finish an ordinary exit, but it cannot
+	 * certify a newer attempt. The notifier owns CLAIMED. */
+	atomic64_cmpxchg(&p->sleep_gate, request,
+			 pps_sleep_set_phase(request, clean ? PPS_SLEEP_READY :
+							 PPS_SLEEP_BLOCKED));
+	wake_up_all(&p->sleep_wait);
+}
+
 static void pps_ws(struct work_struct *work)
 {
 	struct erhai_pps *p = container_of(to_delayed_work(work),
 					   struct erhai_pps, work);
 	bool fast;
+	u64 token;
 
 	mutex_lock(&pps_lock);
+	if (READ_ONCE(p->stopping))
+		goto parked;
+	token = atomic64_read_acquire(&p->sleep_gate);
+	if (pps_sleep_phase(token) == PPS_SLEEP_REQUESTED) {
+		pps_sleep_work(p, token);
+		if (pps_sleep_phase(atomic64_read(&p->sleep_gate)) != PPS_SLEEP_OPEN)
+			goto parked;
+		/* Request timed out; finish/retry ordinary EXIT while awake. */
+		goto requeue;
+	}
+	if (pps_sleep_phase(token) != PPS_SLEEP_OPEN)
+		goto parked;
 	pps_poll(p);
 	pps_cp_backstop(p);
 	pps_trace_sample(p);
+requeue:
 	fast = pps_cp_is_engaged() || p->cp_lift_since;
 	mutex_unlock(&pps_lock);
 	/* while the charge pump is engaged (or being entered), poll at the
@@ -2225,11 +2323,90 @@ static void pps_ws(struct work_struct *work)
 	 * window); otherwise the normal telemetry cadence is fine.  A dropped
 	 * poll = a watchdog expiry self-clears REG_07, so this can only slow the
 	 * CP down, never strand it. */
-	if (!READ_ONCE(p->stopping))
-		schedule_delayed_work(&p->work,
-				      msecs_to_jiffies(fast ? pps_cp_feed_ms : pps_poll_ms));
+	if (!READ_ONCE(p->stopping) &&
+	    pps_sleep_phase(atomic64_read(&p->sleep_gate)) == PPS_SLEEP_OPEN)
+		queue_delayed_work(system_freezable_wq, &p->work,
+				   msecs_to_jiffies(fast ? pps_cp_feed_ms : pps_poll_ms));
+	return;
+parked:
+	mutex_unlock(&pps_lock);
 }
 
+/* PM notifier is never a charger owner and never waits on pps_lock.
+ * The only bounded wait is the worker's generation-tagged evidence. */
+static int pps_sleep_prepare(struct erhai_pps *p)
+{
+	u64 open = atomic64_read(&p->sleep_gate), request, ready, blocked, claim;
+	unsigned long left;
+
+	if (READ_ONCE(p->stopping) || pps_sleep_phase(open) != PPS_SLEEP_OPEN)
+		return -EAGAIN;
+	request = pps_sleep_set_phase(open + (1ULL << PPS_SLEEP_PHASE_BITS),
+				      PPS_SLEEP_REQUESTED);
+	ready = pps_sleep_set_phase(request, PPS_SLEEP_READY);
+	blocked = pps_sleep_set_phase(request, PPS_SLEEP_BLOCKED);
+	claim = pps_sleep_set_phase(request, PPS_SLEEP_CLAIMED);
+
+	/* Try the idle path before asking the worker to make a round-trip. */
+	if (mutex_trylock(&pps_lock)) {
+		if (pps_sleep_host_clean(p)) {
+			if (p->state != PPS_IDLE)
+				pps_enter(p, PPS_IDLE, "suspend-parked");
+			atomic64_set(&p->sleep_gate, claim);
+			mutex_unlock(&pps_lock);
+			return 0;
+		}
+		if (p->pd9v_reserved) {
+			mutex_unlock(&pps_lock);
+			return -EAGAIN;
+		}
+		mutex_unlock(&pps_lock);
+	}
+	WRITE_ONCE(p->sleep_deadline, jiffies + msecs_to_jiffies(PPS_SLEEP_BUDGET_MS));
+	atomic64_set_release(&p->sleep_gate, request);
+	pps_sleep_kick(p);
+	left = wait_event_timeout(p->sleep_wait,
+			(u64)atomic64_read(&p->sleep_gate) == ready ||
+			(u64)atomic64_read(&p->sleep_gate) == blocked,
+			msecs_to_jiffies(PPS_SLEEP_BUDGET_MS));
+	if (left && time_before_eq(jiffies, READ_ONCE(p->sleep_deadline)) &&
+	    (u64)atomic64_cmpxchg(&p->sleep_gate, ready, claim) == ready)
+		return 0;
+
+	/* This notifier's own veto does not receive robust-chain POST.
+	 * Reopen only our gate; a late worker cannot publish against it. */
+	atomic64_set(&p->sleep_gate, pps_sleep_set_phase(request, PPS_SLEEP_OPEN));
+	pps_sleep_kick(p);
+	pr_warn_ratelimited("erhai_pps: suspend deferred; host handoff not confirmed\n");
+	return -EAGAIN;
+}
+
+static int pps_pm_notify(struct notifier_block *nb, unsigned long action,
+			 void *unused)
+{
+	struct erhai_pps *p = container_of(nb, struct erhai_pps, pm_nb);
+	u64 gate;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		return notifier_from_errno(pps_sleep_prepare(p));
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		gate = atomic64_read(&p->sleep_gate);
+		if (pps_sleep_phase(gate) == PPS_SLEEP_CLAIMED) {
+			atomic64_set(&p->sleep_gate,
+				     pps_sleep_set_phase(gate, PPS_SLEEP_OPEN));
+			pps_sleep_kick(p);
+		}
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_OK;
+}
 
 /* ---- debugfs ---- */
 static int pps_state_show(struct seq_file *s, void *v)
@@ -2271,6 +2448,11 @@ static ssize_t pps_cmd_write(struct file *f, const char __user *ubuf,
 	buf[n] = '\0';
 
 	mutex_lock(&pps_lock);
+	if (READ_ONCE(p->stopping) ||
+	    pps_sleep_phase(atomic64_read(&p->sleep_gate)) != PPS_SLEEP_OPEN) {
+		mutex_unlock(&pps_lock);
+		return -EBUSY;
+	}
 	if (strncmp(buf, "start", 5) == 0) {
 		if (p->state == PPS_IDLE)
 			pps_enter(p, PPS_ARMED, "manual");
@@ -2290,6 +2472,7 @@ static const struct file_operations pps_cmd_fops = {
 static int __init erhai_pps_init(void)
 {
 	struct erhai_pps *p;
+	int ret;
 
 	p = kzalloc(sizeof(*p), GFP_KERNEL);
 	if (!p)
@@ -2297,13 +2480,21 @@ static int __init erhai_pps_init(void)
 
 	p->state = PPS_IDLE;
 	INIT_DELAYED_WORK(&p->work, pps_ws);
+	atomic64_set(&p->sleep_gate, PPS_SLEEP_OPEN);
+	init_waitqueue_head(&p->sleep_wait);
+	p->pm_nb.notifier_call = pps_pm_notify;
+	ret = register_pm_notifier(&p->pm_nb);
+	if (ret) {
+		kfree(p);
+		return ret;
+	}
 	g_pps = p;
 
 	p->debugfs = debugfs_create_dir("erhai_pps", NULL);
 	debugfs_create_file("state", 0444, p->debugfs, p, &pps_state_fops);
 	debugfs_create_file("cmd", 0200, p->debugfs, p, &pps_cmd_fops);
 	/* the engine polls even before the ADSP is up (returns cleanly) */
-	schedule_delayed_work(&p->work, msecs_to_jiffies(5000));
+	queue_delayed_work(system_freezable_wq, &p->work, msecs_to_jiffies(5000));
 
 	pr_info("erhai_pps: PPS host engine loaded (poll %u ms, target %u mV/%u mA, FCC %u mA, soc<=%u%%)\n",
 		pps_poll_ms, pps_target_volt_mv, pps_target_curr_ma, pps_fcc_ma,
@@ -2319,6 +2510,7 @@ static void __exit erhai_pps_exit(void)
 		return;
 	/* Do not synchronize delayed work while holding the lock that
 	 * the work must acquire. Prevent a racing self-requeue first. */
+	unregister_pm_notifier(&p->pm_nb);
 	WRITE_ONCE(p->stopping, true);
 	cancel_delayed_work_sync(&p->work);
 	mutex_lock(&pps_lock);
