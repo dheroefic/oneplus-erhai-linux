@@ -656,9 +656,36 @@ static int xn242_get_modes(struct drm_panel *panel,
 /* Send the panel-side DSC bring-up commands (0x3B porch, PPS,
  * compression_mode, exit_sleep, display_on). Called from enable() once
  * dsi_timing_setup() has populated ctx->dsc with valid RC parameters. */
+/*
+ * On this panel DSI0 is the trigger link. The Qualcomm bonded command
+ * manager mirrors every write to DSI1 and acknowledges the DSI1 write
+ * without transferring it. Keep the non-synchronised path unchanged.
+ */
+static bool xn242_commands_are_mirrored(struct xn242 *ctx)
+{
+	struct device_node *primary, *secondary;
+
+	if (!ctx->dsi[0] || !ctx->dsi[1] ||
+	    !ctx->dsi[0]->host || !ctx->dsi[1]->host ||
+	    !ctx->dsi[0]->host->dev || !ctx->dsi[1]->host->dev)
+		return false;
+
+	primary = ctx->dsi[0]->host->dev->of_node;
+	secondary = ctx->dsi[1]->host->dev->of_node;
+
+	return primary && secondary && primary != secondary &&
+		of_property_read_bool(primary, "qcom,dual-dsi-mode") &&
+		of_property_read_bool(secondary, "qcom,dual-dsi-mode") &&
+		of_property_read_bool(primary, "qcom,sync-dual-dsi") &&
+		of_property_read_bool(secondary, "qcom,sync-dual-dsi") &&
+		of_property_read_bool(primary, "qcom,master-dsi") &&
+		!of_property_read_bool(secondary, "qcom,master-dsi");
+}
+
 static void xn242_apply_dsc_mode(struct xn242 *ctx)
 {
 	struct drm_dsc_config dsc_tmp;
+	bool mirrored = xn242_commands_are_mirrored(ctx);
 	int i;
 
 	if (!ctx->enabled)
@@ -678,6 +705,15 @@ static void xn242_apply_dsc_mode(struct xn242 *ctx)
 			continue;
 
 		ctx->dsi[i]->mode_flags |= MIPI_DSI_MODE_LPM;
+
+		/*
+		 * Only the confirmed mirrored secondary transfer is a no-op.
+		 * The primary still keeps its 10/10/120 ms DSC and sleep-out
+		 * waits, and xn242_enable() retains the 28 ms display-on
+		 * settling interval (stock XN242 on-command has 10 ms).
+		 */
+		if (i == 1 && mirrored)
+			continue;
 
 		/* 0x3B: Android's value 0x03E8=1000. Not the chunk size — panel-internal timing. */
 		{
