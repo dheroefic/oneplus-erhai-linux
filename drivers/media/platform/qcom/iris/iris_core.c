@@ -3,12 +3,111 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/pm_runtime.h>
+#include <linux/sysfs.h>
 
 #include "iris_core.h"
 #include "iris_firmware.h"
 #include "iris_state.h"
 #include "iris_vpu_common.h"
+
+static int iris_busy_index(enum domain_type domain)
+{
+	return domain == DECODER ? 0 : 1;
+}
+
+void iris_busy_update(struct iris_core *core, enum domain_type domain,
+		      bool streaming)
+{
+	unsigned long flags;
+	int idx = iris_busy_index(domain);
+
+	spin_lock_irqsave(&core->busy_lock, flags);
+	if (streaming) {
+		if (!core->busy_streams[idx]++)
+			core->busy_start_ns[idx] = ktime_get_ns();
+	} else if (core->busy_streams[idx]) {
+		if (!--core->busy_streams[idx])
+			core->busy_total_ns[idx] +=
+				ktime_get_ns() - core->busy_start_ns[idx];
+	}
+	spin_unlock_irqrestore(&core->busy_lock, flags);
+}
+
+static u64 iris_busy_total_ns(struct iris_core *core, int idx, u64 now)
+{
+	u64 total = core->busy_total_ns[idx];
+
+	if (core->busy_streams[idx])
+		total += now - core->busy_start_ns[idx];
+
+	return total;
+}
+
+static int iris_busy_percent(struct iris_core *core, enum domain_type domain)
+{
+	unsigned long flags;
+	u64 now, total, busy_delta, wall_delta;
+	int idx = iris_busy_index(domain);
+	int percent = 0;
+
+	spin_lock_irqsave(&core->busy_lock, flags);
+	now = ktime_get_ns();
+	total = iris_busy_total_ns(core, idx, now);
+	if (!core->busy_sample_ns[idx]) {
+		core->busy_sample_ns[idx] = now;
+		core->busy_sample_busy_ns[idx] = total;
+	} else {
+		busy_delta = total - core->busy_sample_busy_ns[idx];
+		wall_delta = now - core->busy_sample_ns[idx];
+		/* Multiple readers should not produce tiny, misleading windows.
+		 * This measures time with a streaming session, not VPU cycles.
+		 */
+		if (wall_delta >= 100 * NSEC_PER_MSEC) {
+			core->busy_cached_percent[idx] =
+				mul_u64_u64_div_u64(min(busy_delta, wall_delta),
+						   100, wall_delta);
+			core->busy_sample_ns[idx] = now;
+			core->busy_sample_busy_ns[idx] = total;
+		}
+		percent = core->busy_cached_percent[idx];
+	}
+	spin_unlock_irqrestore(&core->busy_lock, flags);
+
+	return percent;
+}
+
+static ssize_t decoder_busy_percent_show(struct device *dev,
+					 struct device_attribute *attr,
+					 char *buf)
+{
+	struct iris_core *core = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", iris_busy_percent(core, DECODER));
+}
+static DEVICE_ATTR_RO(decoder_busy_percent);
+
+static ssize_t encoder_busy_percent_show(struct device *dev,
+					 struct device_attribute *attr,
+					 char *buf)
+{
+	struct iris_core *core = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", iris_busy_percent(core, ENCODER));
+}
+static DEVICE_ATTR_RO(encoder_busy_percent);
+
+static struct attribute *iris_busy_attrs[] = {
+	&dev_attr_decoder_busy_percent.attr,
+	&dev_attr_encoder_busy_percent.attr,
+	NULL
+};
+
+const struct attribute_group iris_busy_group = {
+	.attrs = iris_busy_attrs,
+};
 
 void iris_core_deinit(struct iris_core *core)
 {
