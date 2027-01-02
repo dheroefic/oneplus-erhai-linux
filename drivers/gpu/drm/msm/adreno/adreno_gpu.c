@@ -408,11 +408,26 @@ int adreno_get_param(struct msm_gpu *gpu, struct msm_context *ctx,
 		return 0;
 	case MSM_PARAM_TIMESTAMP:
 		if (adreno_gpu->funcs->get_timestamp) {
-			pm_runtime_get_sync(&gpu->pdev->dev);
-			*value = adreno_gpu->funcs->get_timestamp(gpu);
-			pm_runtime_put_autosuspend(&gpu->pdev->dev);
+			int ret;
 
-			return 0;
+			/* YDDZ d57ea49b: resume and initialize just as submit does.
+			 * Avoid register reads with a failed runtime-PM resume.
+			 */
+			ret = mutex_lock_interruptible(&gpu->lock);
+			if (ret)
+				return ret;
+
+			ret = pm_runtime_resume_and_get(&gpu->pdev->dev);
+			if (ret < 0)
+				goto unlock_timestamp;
+
+			ret = msm_gpu_hw_init(gpu);
+			if (!ret)
+				*value = adreno_gpu->funcs->get_timestamp(gpu);
+			pm_runtime_put_autosuspend(&gpu->pdev->dev);
+unlock_timestamp:
+			mutex_unlock(&gpu->lock);
+			return ret;
 		}
 		return -EINVAL;
 	case MSM_PARAM_PRIORITIES:
