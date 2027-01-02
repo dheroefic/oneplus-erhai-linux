@@ -343,6 +343,13 @@ struct fastrpc_dma_buf_attachment {
 	struct list_head node;
 };
 
+enum fastrpc_map_type {
+	FASTRPC_MAP_CTX_BUFFER,
+	FASTRPC_MAP_DSP_HANDLE,
+	FASTRPC_MAP_CLIENT,
+	FASTRPC_MAP_INIT_FILE,
+};
+
 struct fastrpc_map {
 	struct list_head node;
 	struct fastrpc_user *fl;
@@ -357,21 +364,18 @@ struct fastrpc_map {
 	u64 raddr;
 	u32 attr;
 	struct kref refcount;
-	/* erhai (b77): which path attached it: "ctx", "user", "init-file" */
+	/* erhai (b77): attachment path: "ctx", "handle", "user", "init-file" */
 	const char *kind;
 	/*
-	 * erhai (b33): set when this map was created BY a context (kind "ctx",
-	 * fastrpc_create_maps()), i.e. when the map's single reference belongs
-	 * to that context and is dropped in fastrpc_context_free().  Such a map
-	 * is also linked in fl->maps, but it must NOT be put by the fd-close
-	 * release: doing that freed the map while the (parked) context still
-	 * referenced it, and the context's own put then decremented zero --
-	 * "refcount_t: underflow; use-after-free" from fastrpc_context_free
-	 * (inlined fastrpc_map_put) at every shutdown that had an interrupted
-	 * invoke.  A map the context merely REFERENCED (a lookup with take_ref,
-	 * kind "user"/"init-file") keeps owner_ctx == NULL and is released here.
+	 * The list is an index, not an owner. Every invocation slot holds its
+	 * own kref. Client/init-file and DSP handle lifetimes are independent
+	 * of the invocation, and each published persistent owner holds a
+	 * separate kref. Type is immutable; owner/unmap state is under fl->lock.
 	 */
-	struct fastrpc_invoke_ctx *owner_ctx;
+	enum fastrpc_map_type type;
+	bool persistent_ref;
+	bool handle_sent;
+	bool unmap_pending;
 };
 
 struct fastrpc_invoke_ctx {
@@ -906,6 +910,11 @@ static void fastrpc_free_map(struct kref *ref)
 
 	map = container_of(ref, struct fastrpc_map, refcount);
 
+	/* Remove the zero-ref object before sleeping or releasing dma-buf. */
+	spin_lock(&map->fl->lock);
+	list_del_init(&map->node);
+	spin_unlock(&map->fl->lock);
+
 	if (map->table) {
 		if (map->attr & FASTRPC_ATTR_SECUREMAP) {
 			struct qcom_scm_vmperm perm;
@@ -921,6 +930,10 @@ static void fastrpc_free_map(struct kref *ref)
 				dev_err(map->fl->sctx->dev,
 					"Failed to assign memory dma_addr %pad size 0x%llx err %d\n",
 					&map->dma_addr, map->len, err);
+				/* Quarantine: do not reuse or unmap memory still assigned
+				 * to a secure VM. The map is no longer in fl->maps.
+				 */
+				map->fl = NULL;
 				return;
 			}
 		}
@@ -944,32 +957,13 @@ static void fastrpc_free_map(struct kref *ref)
 		fastrpc_iova_summary(map->fl, tag);
 	}
 
-	if (map->fl) {
-		spin_lock(&map->fl->lock);
-		list_del_init(&map->node);
-		spin_unlock(&map->fl->lock);
-		map->fl = NULL;
-	}
-
 	kfree(map);
 }
 
 static noinline void fastrpc_map_put(struct fastrpc_map *map)
 {
-	if (!map)
-		return;
-
-	/*
-	 * erhai (b32-test-03 diagnostic): a put on a map that is already at zero
-	 * is the double put this build chases (the 2026-10-23
-	 * "refcount_t: underflow; use-after-free").  %pS names the call site.
-	 */
-	if (!kref_read(&map->refcount))
-		pr_warn("erhai DIAG map-put on a DEAD map %px fd %d size 0x%llx kind %s owner_ctx %px from %pS\n",
-			map, map->fd, map->size, map->kind ? map->kind : "?",
-			map->owner_ctx, __builtin_return_address(0));
-
-	kref_put(&map->refcount, fastrpc_free_map);
+	if (map)
+		kref_put(&map->refcount, fastrpc_free_map);
 }
 
 static int fastrpc_map_get(struct fastrpc_map *map)
@@ -980,11 +974,11 @@ static int fastrpc_map_get(struct fastrpc_map *map)
 	return kref_get_unless_zero(&map->refcount) ? 0 : -ENOENT;
 }
 
-
-static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
-			    struct fastrpc_map **ppmap, bool take_ref)
+/* Only ordinary buffer arguments may borrow a compatible existing map. */
+static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd, u64 len,
+			      u32 attr, struct fastrpc_map **ppmap)
 {
-	struct fastrpc_map *map = NULL;
+	struct fastrpc_map *map;
 	struct dma_buf *buf;
 	int ret = -ENOENT;
 
@@ -994,14 +988,13 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 
 	spin_lock(&fl->lock);
 	list_for_each_entry(map, &fl->maps, node) {
-		if (map->fd != fd || map->buf != buf)
+		if (map->fd != fd || map->buf != buf ||
+		    map->type == FASTRPC_MAP_DSP_HANDLE ||
+		    map->unmap_pending || map->size < len ||
+		    map->attr != attr)
 			continue;
-
-		if (take_ref) {
-			ret = fastrpc_map_get(map);
-			if (ret)
-				break;
-		}
+		if (fastrpc_map_get(map))
+			continue;
 
 		*ppmap = map;
 		ret = 0;
@@ -1010,8 +1003,113 @@ static int fastrpc_map_lookup(struct fastrpc_user *fl, int fd,
 	spin_unlock(&fl->lock);
 
 	dma_buf_put(buf);
-
 	return ret;
+}
+
+/* Caller holds a local/context reference. Publish a separate persistent one. */
+static void fastrpc_map_publish(struct fastrpc_map *map)
+{
+	spin_lock(&map->fl->lock);
+	if (!map->persistent_ref) {
+		kref_get(&map->refcount);
+		map->persistent_ref = true;
+	}
+	spin_unlock(&map->fl->lock);
+}
+
+/* Transfer exactly one persistent reference to the caller under the lock. */
+static bool fastrpc_map_claim_locked(struct fastrpc_map *map)
+{
+	lockdep_assert_held(&map->fl->lock);
+	if (!map->persistent_ref)
+		return false;
+	map->persistent_ref = false;
+	return true;
+}
+
+static void fastrpc_map_drop_persistent(struct fastrpc_map *map)
+{
+	bool claimed;
+
+	spin_lock(&map->fl->lock);
+	claimed = fastrpc_map_claim_locked(map);
+	spin_unlock(&map->fl->lock);
+	if (claimed)
+		fastrpc_map_put(map);
+}
+
+/*
+ * fdlist is a DSP handle release, never an invocation-buffer or client
+ * MEM_MAP release. Transfer the handle's persistent reference while locked,
+ * rather than returning an unpinned map pointer from a generic lookup.
+ * If the numeric fd has changed identity, defer ambiguous releases to close.
+ */
+static void fastrpc_map_release_handle(struct fastrpc_user *fl, int fd)
+{
+	struct fastrpc_map *map, *candidate = NULL;
+	struct dma_buf *buf;
+	bool ambiguous = false;
+
+	buf = dma_buf_get(fd);
+	if (IS_ERR(buf))
+		return;
+
+	spin_lock(&fl->lock);
+	list_for_each_entry(map, &fl->maps, node) {
+		if (map->type != FASTRPC_MAP_DSP_HANDLE ||
+		    !map->persistent_ref || map->fd != fd)
+			continue;
+
+		if (map->buf != buf) {
+			ambiguous = true;
+			break;
+		}
+		/* Another invocation can send while we are reading fdlist.
+		 * Do not let a release consume an unconfirmed send's pin.
+		 * An early cross-invocation release is conservatively deferred.
+		 */
+		if (!map->handle_sent)
+			continue;
+		if (candidate) {
+			/* fdlist carries no map/IOVA token. Two distinct sent
+			 * attachments with the same fd cannot be disambiguated.
+			 */
+			ambiguous = true;
+			break;
+		}
+		candidate = map;
+	}
+	if (ambiguous || !candidate || !fastrpc_map_claim_locked(candidate))
+		candidate = NULL;
+	spin_unlock(&fl->lock);
+
+	dma_buf_put(buf);
+	fastrpc_map_put(candidate);
+	if (ambiguous)
+		dev_warn_ratelimited(fl->sctx->dev,
+				     "ambiguous DSP handle release fd %d deferred to close\n",
+				     fd);
+}
+
+static void fastrpc_map_release_persistent_refs(struct fastrpc_user *fl)
+{
+	struct fastrpc_map *map, *claimed;
+
+	/* Re-read the list under lock each time; final put may sleep. */
+	for (;;) {
+		claimed = NULL;
+		spin_lock(&fl->lock);
+		list_for_each_entry(map, &fl->maps, node) {
+			if (fastrpc_map_claim_locked(map)) {
+				claimed = map;
+				break;
+			}
+		}
+		spin_unlock(&fl->lock);
+		if (!claimed)
+			break;
+		fastrpc_map_put(claimed);
+	}
 }
 
 static void fastrpc_buf_free(struct fastrpc_buf *buf)
@@ -1181,7 +1279,7 @@ static bool fastrpc_pending_unlink(struct fastrpc_user *fl,
  */
 static void fastrpc_user_release_buffers(struct fastrpc_user *fl, const char *why)
 {
-	struct fastrpc_map *map, *m;
+	struct fastrpc_map *map;
 	struct fastrpc_buf *buf, *b, *imem;
 	LIST_HEAD(intr);
 	unsigned long flags;
@@ -1192,19 +1290,8 @@ static void fastrpc_user_release_buffers(struct fastrpc_user *fl, const char *wh
 	imem = fl->init_mem;
 	fl->init_mem = NULL;
 	list_for_each_entry(map, &fl->maps, node) {
-		/*
-		 * erhai (b33): a map that a CONTEXT created (kind "ctx") is owned
-		 * by that context -- its single reference is dropped in
-		 * fastrpc_context_free().  Putting it here as well freed the map
-		 * while the (parked) context still referenced it, and the
-		 * context's own put then decremented zero: the "refcount_t:
-		 * underflow; use-after-free" from fastrpc_context_free (inlined
-		 * fastrpc_map_put) that every shutdown with an interrupted
-		 * invoke produced.  Leave it to its context -- the fd-close
-		 * cancel below frees that context in the same call, so the IOVA
-		 * still comes back here.
-		 */
-		if (map->owner_ctx) {
+		/* Context-only maps have no persistent reference to release. */
+		if (!map->persistent_ref) {
 			nowned++;
 			owned_sz += map->size;
 			continue;
@@ -1242,13 +1329,7 @@ static void fastrpc_user_release_buffers(struct fastrpc_user *fl, const char *wh
 		fastrpc_iova_summary(fl, "exit-after-init_mem");
 	}
 
-	list_for_each_entry_safe(map, m, &fl->maps, node) {
-		/* erhai (b33): owned by a (still parked) context -- not ours */
-		if (map->owner_ctx)
-			continue;
-		list_del_init(&map->node);
-		fastrpc_map_put(map);
-	}
+	fastrpc_map_release_persistent_refs(fl);
 	fastrpc_iova_summary(fl, "exit-after-maps");
 
 	list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
@@ -1382,53 +1463,9 @@ static void fastrpc_context_free(struct kref *ref)
 	cctx = ctx->cctx;
 	fl = ctx->fl;
 
-	/*
-	 * erhai (b32-test-03 diagnostic): the anomaly this build chases.  Printed
-	 * only when one of the objects this free is about to put is ALREADY at
-	 * zero -- i.e. exactly the "refcount_t: underflow; use-after-free" case,
-	 * the context's own maps included (they are put first, and a map the
-	 * fd-close release already freed warns from inside this function too).
-	 * Silent in normal operation.
-	 */
-	{
-		bool bad = fl && (!kref_read(&fl->refcount) ||
-				  !kref_read(&cctx->refcount));
-
-		for (i = 0; i < ctx->nbufs; i++)
-			if (ctx->maps[i] && !kref_read(&ctx->maps[i]->refcount))
-				bad = true;
-
-		if (bad) {
-			pr_warn("erhai DIAG ctx-free: ctx %px ctxid 0x%llx nbufs %d pid %d fl %px ref %d cctx %px ref %d\n",
-				ctx, ctx->ctxid, ctx->nbufs, ctx->pid, fl,
-				fl ? kref_read(&fl->refcount) : -1, cctx,
-				kref_read(&cctx->refcount));
-			for (i = 0; i < ctx->nbufs; i++)
-				pr_warn("erhai DIAG   map[%d] %px fd %d size 0x%llx kind %s ref %d owner_ctx %px\n",
-					i, ctx->maps[i],
-					ctx->maps[i] ? ctx->maps[i]->fd : -1,
-					ctx->maps[i] ? ctx->maps[i]->size : 0,
-					ctx->maps[i] && ctx->maps[i]->kind ?
-						ctx->maps[i]->kind : "?",
-					ctx->maps[i] ?
-						kref_read(&ctx->maps[i]->refcount) : -1,
-					ctx->maps[i] ?
-						ctx->maps[i]->owner_ctx : NULL);
-			fastrpc_channel_books(cctx, "DIAG ctx-free books");
-		}
-	}
-
-	for (i = 0; i < ctx->nbufs; i++) {
-		/*
-		 * erhai (b33): a map this context created (kind "ctx") is ours --
-		 * the fd-close release deliberately leaves it to us (see struct
-		 * fastrpc_map.owner_ctx); clear the marker so a map that survives
-		 * (still referenced elsewhere) cannot point at a freed context.
-		 */
-		if (ctx->maps[i])
-			ctx->maps[i]->owner_ctx = NULL;
+	/* Every scalar slot, including a handle, owns its own reference. */
+	for (i = 0; i < ctx->nscalars; i++)
 		fastrpc_map_put(ctx->maps[i]);
-	}
 
 	fastrpc_buf_free(ctx->buf);
 
@@ -1705,7 +1742,7 @@ static dma_addr_t fastrpc_compute_dma_addr(struct fastrpc_user *fl, dma_addr_t s
 
 static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 			      u64 len, u32 attr, struct fastrpc_map **ppmap,
-			      const char *kind)
+			      const char *kind, enum fastrpc_map_type type)
 {
 	struct fastrpc_session_ctx *sess = fl->sctx;
 	struct fastrpc_map *map = NULL;
@@ -1726,6 +1763,8 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 
 	map->fl = fl;
 	map->fd = fd;
+	map->type = type;
+	map->kind = kind;
 	map->buf = dma_buf_get(fd);
 	if (IS_ERR(map->buf)) {
 		err = PTR_ERR(map->buf);
@@ -1797,7 +1836,6 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 	}
 	map->va = sg_virt(map->table->sgl);
 	map->len = len;
-	map->kind = kind;
 
 	/* erhai (b77): the ALLOC side for mappings (freed in fastrpc_free_map) */
 	fastrpc_alloc_map_report(fl, fd, kind, map, len);
@@ -1814,7 +1852,6 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 		dst_perms[0].perm = QCOM_SCM_PERM_RW;
 		dst_perms[1].vmid = fl->cctx->vmperms[0].vmid;
 		dst_perms[1].perm = QCOM_SCM_PERM_RWX;
-		map->attr = attr;
 		err = qcom_scm_assign_mem(map->dma_addr, (u64)map->len, &src_perms, dst_perms, 2);
 		if (err) {
 			dev_err(sess->dev,
@@ -1823,6 +1860,8 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 			goto get_err;
 		}
 	}
+	/* A failed assign never marks memory as successfully secure-mapped. */
+	map->attr = attr;
 	spin_lock(&fl->lock);
 	list_add_tail(&map->node, &fl->maps);
 	spin_unlock(&fl->lock);
@@ -1868,24 +1907,13 @@ get_err:
 }
 
 static int fastrpc_map_create(struct fastrpc_user *fl, int fd,
-			      u64 len, u32 attr, struct fastrpc_map **ppmap,
-			      const char *kind, struct fastrpc_invoke_ctx *owner)
+			      u64 len, u32 attr, struct fastrpc_map **ppmap)
 {
-	int err;
-
-	if (!fastrpc_map_lookup(fl, fd, ppmap, true))
+	if (!fastrpc_map_lookup(fl, fd, len, attr, ppmap))
 		return 0;
 
-	/*
-	 * erhai (b33): a map newly created for a context is owned by it -- see
-	 * struct fastrpc_map.owner_ctx.  Maps created for the client (kind
-	 * "user"/"init-file") pass owner == NULL and stay the client's.
-	 */
-	err = fastrpc_map_attach(fl, fd, len, attr, ppmap, kind);
-	if (!err && owner && *ppmap)
-		(*ppmap)->owner_ctx = owner;
-
-	return err;
+	return fastrpc_map_attach(fl, fd, len, attr, ppmap, "ctx",
+				  FASTRPC_MAP_CTX_BUFFER);
 }
 
 /*
@@ -1963,12 +1991,11 @@ static int fastrpc_create_maps(struct fastrpc_invoke_ctx *ctx)
 
 		if (i < ctx->nbufs)
 			err = fastrpc_map_create(ctx->fl, ctx->args[i].fd,
-				 ctx->args[i].length, ctx->args[i].attr, &ctx->maps[i],
-				 "ctx", ctx);
+				 ctx->args[i].length, ctx->args[i].attr, &ctx->maps[i]);
 		else
 			err = fastrpc_map_attach(ctx->fl, ctx->args[i].fd,
 				 ctx->args[i].length, ctx->args[i].attr, &ctx->maps[i],
-				 "ctx");
+				 "handle", FASTRPC_MAP_DSP_HANDLE);
 		if (err) {
 			dev_err(dev, "Error Creating map %d\n", err);
 			return -EINVAL;
@@ -2128,7 +2155,6 @@ static int fastrpc_put_args(struct fastrpc_invoke_ctx *ctx,
 {
 	union fastrpc_remote_arg *rpra = ctx->rpra;
 	struct fastrpc_user *fl = ctx->fl;
-	struct fastrpc_map *mmap = NULL;
 	u64 *fdlist = ctx->fdlist;
 	int i, inbufs;
 	int ret = 0;
@@ -2157,8 +2183,8 @@ cleanup_fdlist:
 	for (i = 0; i < FASTRPC_MAX_FDLIST; i++) {
 		if (!fdlist[i])
 			break;
-		if (!fastrpc_map_lookup(fl, (int)fdlist[i], &mmap, false))
-			fastrpc_map_put(mmap);
+		if (fdlist[i] <= INT_MAX)
+			fastrpc_map_release_handle(fl, (int)fdlist[i]);
 	}
 
 	return ret;
@@ -2171,7 +2197,7 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	struct fastrpc_channel_ctx *cctx;
 	struct fastrpc_user *fl = ctx->fl;
 	struct fastrpc_msg *msg = &ctx->msg;
-	int ret;
+	int i, ret;
 
 	cctx = fl->cctx;
 	msg->client_id = fl->client_id;
@@ -2185,14 +2211,33 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
 	msg->sc = ctx->sc;
 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
+	for (i = ctx->nbufs; i < ctx->nscalars; i++)
+		if (ctx->maps[i])
+			fastrpc_map_publish(ctx->maps[i]);
+
 	fastrpc_context_get(ctx);
 	clear_bit(0, &ctx->reply_put_done);
 
 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
 
-	/* Send failure owns the reference only if no reply claimed it. */
-	if (ret && !test_and_set_bit(0, &ctx->reply_put_done))
+	if (ret && !test_and_set_bit(0, &ctx->reply_put_done)) {
+		/* Send failed and no reply claimed the send ref. Each handle
+		 * still has its context ref even if another fdlist claimed it.
+		 */
+		for (i = ctx->nbufs; i < ctx->nscalars; i++)
+			if (ctx->maps[i])
+				fastrpc_map_drop_persistent(ctx->maps[i]);
 		fastrpc_context_put(ctx);
+	} else {
+		/* Accepted send, or a racing response already owns the send ref.
+		 * Context refs protect all slots while the caller completes send.
+		 */
+		spin_lock(&fl->lock);
+		for (i = ctx->nbufs; i < ctx->nscalars; i++)
+			if (ctx->maps[i])
+				ctx->maps[i]->handle_sent = true;
+		spin_unlock(&fl->lock);
+	}
 
 	return ret;
 
@@ -2271,6 +2316,7 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 {
 	struct fastrpc_invoke_ctx *ctx = NULL;
 	struct fastrpc_buf *buf, *b;
+	bool sent = false;
 
 	int err = 0;
 
@@ -2299,6 +2345,7 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 	err = fastrpc_invoke_send(fl->sctx, ctx, kernel, handle);
 	if (err)
 		goto bail;
+	sent = true;
 
 	/*
 	 * Set message context as polled if the call is for a user PD
@@ -2324,7 +2371,7 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
 		goto bail;
 
 bail:
-	if (err != -ERESTARTSYS && err != -ETIMEDOUT) {
+	if (!sent || (err != -ERESTARTSYS && err != -ETIMEDOUT)) {
 		/*
 		 * We are done with this compute context.  Put it only if WE took
 		 * it off the pending list -- the fd-close release may have
@@ -2346,7 +2393,7 @@ bail:
 			 err, handle, sc, current->pid, fl->client_id, kernel);
 	}
 
-	if (err == -ERESTARTSYS) {
+	if (sent && err == -ERESTARTSYS) {
 		spin_lock(&fl->lock);
 		list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
 			list_del(&buf->node);
@@ -2577,8 +2624,8 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	fl->pd = USER_PD;
 
 	if (init.filelen && init.filefd) {
-		err = fastrpc_map_create(fl, init.filefd, init.filelen, 0, &map,
-					 "init-file", NULL);
+		err = fastrpc_map_attach(fl, init.filefd, init.filelen, 0, &map,
+					 "init-file", FASTRPC_MAP_INIT_FILE);
 		if (err)
 			goto err;
 	}
@@ -2627,6 +2674,10 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	if (err)
 		goto err_invoke;
 
+	if (map) {
+		fastrpc_map_publish(map);
+		fastrpc_map_put(map);
+	}
 	/* erhai: tie this DSP process to its client, for the leak trace */
 	fastrpc_dump_user_state(fl, "init-create-ok");
 
@@ -3191,21 +3242,35 @@ err_assign:
 	return err;
 }
 
-static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_mem_unmap *req)
+static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl,
+				      struct fastrpc_mem_unmap *req,
+				      struct fastrpc_map *target)
 {
 	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
-	struct fastrpc_map *map = NULL, *iter, *m;
+	struct fastrpc_map *map = NULL, *iter;
+	bool claimed = false;
 	struct fastrpc_mem_unmap_req_msg req_msg = { 0 };
 	int err = 0;
 	u32 sc;
 	struct device *dev = fl->sctx->dev;
 
 	spin_lock(&fl->lock);
-	list_for_each_entry_safe(iter, m, &fl->maps, node) {
-		if ((req->fd < 0 || iter->fd == req->fd) && (iter->raddr == req->vaddr)) {
-			map = iter;
-			break;
+	list_for_each_entry(iter, &fl->maps, node) {
+		if (iter->type != FASTRPC_MAP_CLIENT || !iter->persistent_ref ||
+		    (req->fd >= 0 && iter->fd != req->fd) ||
+		    iter->raddr != req->vaddr)
+			continue;
+		if (iter->unmap_pending) {
+			spin_unlock(&fl->lock);
+			return -EBUSY;
 		}
+		if (target && iter != target)
+			continue;
+		if (fastrpc_map_get(iter))
+			continue;
+		iter->unmap_pending = true;
+		map = iter;
+		break;
 	}
 
 	spin_unlock(&fl->lock);
@@ -3226,23 +3291,21 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_UNMAP, 1, 0);
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
 				      &args[0]);
-	if (err) {
+	if (err)
 		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error %d\n",
 			map->fd, map->raddr, err);
-		if (release_failed_unmap)
-			/*
-			 * erhai: release the host mapping (dma_buf attachment +
-			 * its SMMU/IOVA range) instead of leaving it in
-			 * fl->maps for the whole lifetime of this client -- the
-			 * DSP has just told us it does not have it any more.
-			 * See the parameter above.
-			 */
-			fastrpc_map_put(map);
-		return err;
-	}
-	fastrpc_map_put(map);
 
-	return 0;
+	spin_lock(&fl->lock);
+	if (!err || release_failed_unmap)
+		claimed = fastrpc_map_claim_locked(map);
+	map->unmap_pending = false;
+	spin_unlock(&fl->lock);
+
+	if (claimed)
+		fastrpc_map_put(map); /* persistent client ref */
+	fastrpc_map_put(map); /* local unmap ref */
+
+	return err;
 }
 
 static int fastrpc_req_mem_unmap(struct fastrpc_user *fl, char __user *argp)
@@ -3252,7 +3315,7 @@ static int fastrpc_req_mem_unmap(struct fastrpc_user *fl, char __user *argp)
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
 
-	return fastrpc_req_mem_unmap_impl(fl, &req);
+	return fastrpc_req_mem_unmap_impl(fl, &req, NULL);
 }
 
 static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
@@ -3272,7 +3335,8 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 		return -EFAULT;
 
 	/* create SMMU mapping */
-	err = fastrpc_map_create(fl, req.fd, req.length, 0, &map, "user", NULL);
+	err = fastrpc_map_attach(fl, req.fd, req.length, 0, &map, "user",
+				 FASTRPC_MAP_CLIENT);
 	if (err) {
 		dev_err(dev, "failed to map buffer, fd = %d\n", req.fd);
 		return err;
@@ -3312,18 +3376,22 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
 
 	/* update the buffer to be able to deallocate the memory on the DSP */
 	map->raddr = rsp_msg.vaddr;
+	fastrpc_map_publish(map);
 
 	/* let the client know the address to use */
 	req.vaddrout = rsp_msg.vaddr;
 
 	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
 		/* unmap the memory and release the buffer */
+		req_unmap.fd = req.fd;
 		req_unmap.vaddr = (uintptr_t) rsp_msg.vaddr;
 		req_unmap.length = map->len;
-		fastrpc_req_mem_unmap_impl(fl, &req_unmap);
+		fastrpc_req_mem_unmap_impl(fl, &req_unmap, map);
+		fastrpc_map_put(map);
 		return -EFAULT;
 	}
 
+	fastrpc_map_put(map);
 	return 0;
 
 err_invoke:
