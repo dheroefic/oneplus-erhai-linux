@@ -11,6 +11,7 @@
 #include <linux/debugfs.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/seq_file.h>
 
 #include <drm/drm_atomic.h>
@@ -385,25 +386,74 @@ int dpu_encoder_get_crc(const struct drm_encoder *drm_enc, u32 *crcs, int pos)
 	return entries_added;
 }
 
-static void _dpu_encoder_setup_dither(struct dpu_hw_pingpong *hw_pp, unsigned bpc)
+/*
+ * Erhai XN242 uses an RGB888, DSC 8-bpc link even in the stock Android
+ * device tree. Preserve that link and the compositor's framebuffer format.
+ * Optional spatial dither only; do not enable by default without panel QA.
+ */
+static bool erhai_dsi_dither_temporal;
+module_param_named(erhai_dsi_dither_temporal, erhai_dsi_dither_temporal, bool, 0444);
+MODULE_PARM_DESC(erhai_dsi_dither_temporal,
+		 "Temporal dither on Erhai XN242 when 8-bpc dither is active");
+
+static bool erhai_dsi_dither8;
+module_param_named(erhai_dsi_dither8, erhai_dsi_dither8, bool, 0444);
+MODULE_PARM_DESC(erhai_dsi_dither8,
+		 "Experimental spatial 8-bpc dither on Erhai XN242 only");
+
+static bool _dpu_encoder_erhai_dither8(const struct dpu_encoder_virt *dpu_enc)
+{
+	struct device_node *panel;
+	const struct drm_dsc_config *dsc = dpu_enc->dsc;
+	bool available;
+
+	if (!erhai_dsi_dither8 ||
+	    dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    !dpu_enc->connector ||
+	    dpu_enc->connector->connector_type != DRM_MODE_CONNECTOR_DSI ||
+	    !of_machine_is_compatible("oneplus,erhai") ||
+	    !dsc || dsc->bits_per_component != 8 ||
+	    dsc->bits_per_pixel != (8 << 4) ||
+	    dsc->slice_width != 848 || dsc->slice_height != 20 ||
+	    dsc->pic_height != 2400 ||
+	    (dsc->pic_width != 3392 && dsc->pic_width != 1696))
+		return false;
+
+	panel = of_find_compatible_node(NULL, NULL, "oneplus,erhai-xn242");
+	if (!panel)
+		return false;
+	available = of_device_is_available(panel);
+	of_node_put(panel);
+
+	return available;
+}
+
+static void _dpu_encoder_setup_dither(struct dpu_hw_pingpong *hw_pp,
+				      unsigned bpc, bool erhai_dither8)
 {
 	struct dpu_hw_dither_cfg dither_cfg = { 0 };
 
 	if (!hw_pp->ops.setup_dither)
 		return;
 
-	switch (bpc) {
-	case 6:
-		dither_cfg.c0_bitdepth = 6;
-		dither_cfg.c1_bitdepth = 6;
-		dither_cfg.c2_bitdepth = 6;
-		dither_cfg.c3_bitdepth = 6;
-		dither_cfg.temporal_en = 0;
-		break;
-	default:
+	/*
+	 * For the opt-in, verified 8-bpc XN242 output, the existing pingpong
+	 * block encodes depth 8 as 2 per channel. Temporal dithering is
+	 * opt-in separately and must not leak to unrelated outputs.
+	 * All other outputs retain the original 6-bpc-only behavior.
+	 */
+	if (erhai_dither8)
+		bpc = 8;
+	else if (bpc != 6) {
 		hw_pp->ops.setup_dither(hw_pp, NULL);
 		return;
 	}
+
+	dither_cfg.c0_bitdepth = bpc;
+	dither_cfg.c1_bitdepth = bpc;
+	dither_cfg.c2_bitdepth = bpc;
+	dither_cfg.c3_bitdepth = bpc;
+	dither_cfg.temporal_en = erhai_dither8 && erhai_dsi_dither_temporal;
 
 	memcpy(&dither_cfg.matrix, dither_matrix,
 			sizeof(u32) * DITHER_MATRIX_SZ);
@@ -1301,10 +1351,13 @@ static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
 	if (dpu_enc->disp_info.intf_type == INTF_DSI &&
 			!WARN_ON(dpu_enc->num_phys_encs == 0)) {
 		unsigned bpc = dpu_enc->connector->display_info.bpc;
+		bool dither8 = _dpu_encoder_erhai_dither8(dpu_enc);
+
 		for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
 			if (!dpu_enc->hw_pp[i])
 				continue;
-			_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc);
+			_dpu_encoder_setup_dither(dpu_enc->hw_pp[i], bpc,
+						  dither8);
 		}
 	}
 }
