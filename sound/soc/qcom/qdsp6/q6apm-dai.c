@@ -482,6 +482,35 @@ err:
 	return ret;
 }
 
+/* YDDZ cc57dfbc: stop FE before DPCM frees the backend.
+ * Erhai's system-sleep path can already have released prtd->graph.
+ */
+static int q6apm_dai_hw_free(struct snd_soc_component *component,
+			     struct snd_pcm_substream *substream)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	struct q6apm_dai_rtd *prtd = runtime ? runtime->private_data : NULL;
+	int ret;
+
+	if (!prtd || !prtd->graph || !prtd->state)
+		return 0;
+
+	/* Trigger STOP alone does not stop the DSP. Prevent new READs from
+	 * the frontend while it is draining, before the backend is freed.
+	 */
+	prtd->state = Q6APM_STREAM_STOPPED;
+	ret = q6apm_graph_stop(prtd->graph);
+	if (ret) {
+		dev_warn(component->dev, "FE graph stop before hw_free failed: %d\n", ret);
+		/* Do not claim successful DSP stop; keep existing close cleanup. */
+		return ret;
+	}
+
+	prtd->state = Q6APM_STREAM_IDLE;
+	q6apm_free_fragments(prtd->graph, substream->stream);
+	return 0;
+}
+
 static int q6apm_dai_close(struct snd_soc_component *component,
 			   struct snd_pcm_substream *substream)
 {
@@ -1108,6 +1137,7 @@ static const struct snd_soc_component_driver q6apm_fe_dai_component = {
 	.pcm_new	= q6apm_dai_pcm_new,
 	.pcm_free	= q6apm_dai_pcm_free,
 	.hw_params	= q6apm_dai_hw_params,
+	.hw_free	= q6apm_dai_hw_free,
 	.pointer	= q6apm_dai_pointer,
 	.trigger	= q6apm_dai_trigger,
 	.ack		= q6apm_dai_ack,
