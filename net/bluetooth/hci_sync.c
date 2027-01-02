@@ -7,6 +7,7 @@
  */
 
 #include <linux/property.h>
+#include <linux/wait_bit.h>
 
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
@@ -5841,6 +5842,15 @@ int hci_stop_discovery_sync(struct hci_dev *hdev)
 		if (test_bit(HCI_INQUIRY, &hdev->flags)) {
 			err = __hci_cmd_sync_status(hdev, HCI_OP_INQUIRY_CANCEL,
 						    0, NULL, HCI_CMD_TIMEOUT);
+			/* Inquiry Complete may arrive just after Command
+			 * Disallowed. Only accept actual completion; never
+			 * manufacture an idle controller by clearing the bit.
+			 */
+			if (err == -EBUSY &&
+			    !wait_on_bit_timeout(&hdev->flags, HCI_INQUIRY,
+						 TASK_UNINTERRUPTIBLE,
+						 msecs_to_jiffies(100)))
+				err = 0;
 			if (err)
 				return err;
 		}
@@ -6479,17 +6489,24 @@ static int hci_pause_discovery_sync(struct hci_dev *hdev)
 	int old_state = hdev->discovery.state;
 	int err;
 
-	/* If discovery already stopped/stopping/paused there nothing to do */
-	if (old_state == DISCOVERY_STOPPED || old_state == DISCOVERY_STOPPING ||
-	    hdev->discovery_paused)
+	/* STOPPING is not necessarily stopped after a failed cancel. */
+	if (old_state == DISCOVERY_STOPPED || hdev->discovery_paused)
 		return 0;
 
 	hci_discovery_set_state(hdev, DISCOVERY_STOPPING);
 	err = hci_stop_discovery_sync(hdev);
-	if (err)
+	if (err) {
+		/* Keep a previously running discovery recoverable. Do not
+		 * revive discovery a user already asked to stop, or undo
+		 * a completion event that changed state while we waited.
+		 */
+		if (hdev->discovery.state == DISCOVERY_STOPPING &&
+		    old_state != DISCOVERY_STOPPING)
+			hci_discovery_set_state(hdev, old_state);
 		return err;
+	}
 
-	hdev->discovery_paused = true;
+	hdev->discovery_paused = old_state != DISCOVERY_STOPPING;
 	hci_discovery_set_state(hdev, DISCOVERY_STOPPED);
 
 	return 0;
@@ -6607,8 +6624,16 @@ int hci_suspend_sync(struct hci_dev *hdev)
 	/* Mark device as suspended */
 	hdev->suspended = true;
 
-	/* Pause discovery if not already stopped */
-	hci_pause_discovery_sync(hdev);
+	/* Do not disconnect links or freeze transport while discovery
+	 * failed to quiesce. The notifier can retry on the next attempt.
+	 */
+	err = hci_pause_discovery_sync(hdev);
+	if (err) {
+		hdev->suspended = false;
+		hdev->suspend_state = BT_RUNNING;
+		bt_dev_warn(hdev, "Discovery pause failed before suspend: %d", err);
+		return -EAGAIN;
+	}
 
 	/* Pause other advertisements */
 	hci_pause_advertising_sync(hdev);
